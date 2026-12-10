@@ -1,7 +1,15 @@
 import { http, HttpResponse } from "msw";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { isPaymentError, PaymentError, supports } from "@paid-tw/payment";
-import { parseRequest, paySuccess, payError, QUERY_URL, server, testProvider } from "./server.js";
+import {
+  parseRequest,
+  paySuccess,
+  payError,
+  QUERY_URL,
+  server,
+  signedEnvelope,
+  testProvider,
+} from "./server.js";
 import { QUERY_FLAT_LINEPAY, QUERY_JSON_PAID, QUERY_QS_JSON_RESULT } from "./fixtures.js";
 
 beforeAll(() => server.listen({ onUnhandledRequest: "error" }));
@@ -78,8 +86,16 @@ describe("PAYUNi getPayment — request signing", () => {
 });
 
 describe("PAYUNi getPayment — error mapping", () => {
-  it("maps QUERY03001 (查無訂單) to NOT_FOUND, preserving the raw code", async () => {
-    server.use(http.post(QUERY_URL, () => HttpResponse.json(payError("QUERY03001"))));
+  it("maps a verified QUERY03001 (查無訂單) to NOT_FOUND, preserving the raw code", async () => {
+    // Sandbox shape: outer and decrypted Status are both QUERY03001, and the
+    // payload is encrypted + hashed like a success.
+    server.use(
+      http.post(QUERY_URL, () =>
+        HttpResponse.json(
+          signedEnvelope("QUERY03001", "Status=QUERY03001&Message=查無符合訂單資料"),
+        ),
+      ),
+    );
 
     const err = await testProvider()
       .getPayment({ merTradeNo: "NOPE" })
@@ -89,6 +105,74 @@ describe("PAYUNi getPayment — error mapping", () => {
     expect((err as PaymentError).code).toBe("NOT_FOUND");
     expect((err as PaymentError).rawCode).toBe("QUERY03001");
     expect((err as PaymentError).rawMessage).toBe("查無符合訂單資料");
+  });
+
+  it("does not report NOT_FOUND from an unsigned outer QUERY03001 alone", async () => {
+    server.use(http.post(QUERY_URL, () => HttpResponse.json(payError("QUERY03001"))));
+
+    const err = await testProvider()
+      .getPayment({ merTradeNo: "NOPE" })
+      .catch((e) => e);
+
+    expect((err as PaymentError).code).toBe("PROVIDER");
+    expect((err as PaymentError).rawCode).toBe("QUERY03001");
+  });
+
+  it("takes the decrypted Status over the outer one", async () => {
+    server.use(
+      http.post(QUERY_URL, () =>
+        HttpResponse.json({
+          ...signedEnvelope("QUERY03001", "Status=QUERY03001&Message=查無符合訂單資料"),
+          Status: "SUCCESS",
+        }),
+      ),
+    );
+
+    const err = await testProvider()
+      .getPayment({ merTradeNo: "NOPE" })
+      .catch((e) => e);
+
+    expect((err as PaymentError).code).toBe("NOT_FOUND");
+  });
+
+  it("rejects a payload whose HashInfo does not match, before decrypting", async () => {
+    server.use(
+      http.post(QUERY_URL, () =>
+        HttpResponse.json({ ...paySuccess(QUERY_JSON_PAID), HashInfo: "0".repeat(64) }),
+      ),
+    );
+
+    const err = await testProvider()
+      .getPayment({ merTradeNo: "ORDER-123" })
+      .catch((e) => e);
+
+    expect((err as PaymentError).code).toBe("AUTH");
+  });
+
+  it("rejects an encrypted payload that comes without HashInfo", async () => {
+    const { HashInfo: _omit, ...noHash } = paySuccess(QUERY_JSON_PAID);
+    server.use(http.post(QUERY_URL, () => HttpResponse.json(noHash)));
+
+    const err = await testProvider()
+      .getPayment({ merTradeNo: "ORDER-123" })
+      .catch((e) => e);
+
+    expect((err as PaymentError).code).toBe("AUTH");
+  });
+
+  it("does not trust an outer error Status when the payload has no Status", async () => {
+    server.use(
+      http.post(QUERY_URL, () =>
+        HttpResponse.json(signedEnvelope("QUERY03001", "Message=no-status")),
+      ),
+    );
+
+    const err = await testProvider()
+      .getPayment({ merTradeNo: "NOPE" })
+      .catch((e) => e);
+
+    expect((err as PaymentError).code).toBe("PROVIDER");
+    expect((err as PaymentError).rawCode).toBe("QUERY03001");
   });
 
   it("maps QUERY01002 (HASH 不符) to AUTH", async () => {

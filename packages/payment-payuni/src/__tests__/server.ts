@@ -69,17 +69,38 @@ export function parseRequest(bodyText: string) {
   };
 }
 
-/** A SUCCESS envelope whose `EncryptInfo` decrypts to `decryptedPayload`. */
-export function paySuccess(decryptedPayload: string) {
+/** HashInfo over an EncryptInfo: SHA-256(HashKey + EncryptInfo + HashIV), upper hex. */
+export function payuniHashInfo(encryptInfo: string, key = KEY, iv = IV): string {
+  return crypto
+    .createHash("sha256")
+    .update(`${key}${encryptInfo}${iv}`)
+    .digest("hex")
+    .toUpperCase();
+}
+
+/** An outer envelope carrying an encrypted, hashed payload (what PAYUNi sends). */
+export function signedEnvelope(status: string, decryptedPayload: string, message = "") {
+  const encryptInfo = payuniEncrypt(decryptedPayload);
   return {
-    Status: "SUCCESS",
-    Message: "Success",
-    EncryptInfo: payuniEncrypt(decryptedPayload),
+    Status: status,
+    ...(message ? { Message: message } : {}),
+    MerID: MERCHANT,
     Version: "2.0",
+    EncryptInfo: encryptInfo,
+    HashInfo: payuniHashInfo(encryptInfo),
   };
 }
 
-/** An error envelope (Status = a PAYUNi QUERYxxxxx code). */
+/** A SUCCESS envelope whose `EncryptInfo` decrypts to `decryptedPayload`. */
+export function paySuccess(decryptedPayload: string) {
+  return signedEnvelope("SUCCESS", decryptedPayload, "Success");
+}
+
+/**
+ * An error envelope with no encrypted payload (Status = a PAYUNi QUERYxxxxx
+ * code). For `QUERY03001` the sandbox sends the signed shape instead — see
+ * {@link signedEnvelope}.
+ */
 export function payError(status: string, message = "") {
   return { Status: status, Message: message };
 }
