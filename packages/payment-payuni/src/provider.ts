@@ -93,28 +93,53 @@ export function createPayuniProvider(config: ProviderRuntimeConfig): PaymentProv
         console.error("[payuni] response:", JSON.stringify(result));
       }
 
-      if (result.Status && result.Status !== "SUCCESS") {
-        const rawMessage = PAYUNI_QUERY_ERRORS[result.Status] ?? result.Message ?? "未知錯誤";
-        throw new PaymentError(
-          mapQueryStatusToCode(result.Status),
-          `${result.Status}: ${rawMessage}`,
-          "payuni",
-          { rawCode: result.Status, rawMessage, raw: result },
-        );
+      // The outer Status is not signed; only the EncryptInfo payload is (GCM tag
+      // + HashInfo). Conclusions about the order come from the verified payload.
+      if (!result.EncryptInfo) {
+        if (result.Status === "QUERY03001") {
+          // A "not found" nobody signed. The sandbox sends QUERY03001 with an
+          // encrypted payload, so a bare one cannot be confirmed.
+          throw new PaymentError(
+            "PROVIDER",
+            "PAYUNi 回應查無訂單（QUERY03001）但沒有可驗證的加密內容，無法確認",
+            "payuni",
+            { rawCode: result.Status, rawMessage: result.Message, raw: result },
+          );
+        }
+        if (result.Status && result.Status !== "SUCCESS") {
+          throw queryStatusError(result.Status, result.Message, result);
+        }
+        throw new PaymentError("PROVIDER", "PAYUNi 回應缺少可解析資料", "payuni", { raw: result });
       }
 
-      const decrypted = result.EncryptInfo
-        ? tryDecrypt(result.EncryptInfo, hashKey, hashIv)
-        : undefined;
-      if (decrypted?.error) {
+      if (!verifyHashInfo(result.EncryptInfo, result.HashInfo, hashKey, hashIv)) {
+        throw new PaymentError("AUTH", "PAYUNi 回應 HashInfo 驗證失敗", "payuni", {
+          rawCode: result.Status,
+          raw: result,
+        });
+      }
+
+      const decrypted = tryDecrypt(result.EncryptInfo, hashKey, hashIv);
+      if (decrypted.error !== undefined) {
         throw new PaymentError("PROVIDER", `PAYUNi 回應解密失敗: ${decrypted.error}`, "payuni", {
           raw: result,
         });
       }
 
-      const parsed = decrypted?.value ? parseDecryptedPayload(decrypted.value) : undefined;
-      if (!parsed) {
-        throw new PaymentError("PROVIDER", "PAYUNi 回應缺少可解析資料", "payuni", { raw: result });
+      const parsed = parseDecryptedPayload(decrypted.value);
+      // The decrypted Status wins over the outer one. Without it, only an outer
+      // SUCCESS (with a verified payload to normalize) is accepted.
+      const status = asString(parsed.Status) ?? (result.Status === "SUCCESS" ? "SUCCESS" : "");
+      if (!status) {
+        throw new PaymentError(
+          "PROVIDER",
+          "PAYUNi 回應的加密內容沒有 Status，無法確認查詢結果",
+          "payuni",
+          { rawCode: result.Status, raw: result },
+        );
+      }
+      if (status !== "SUCCESS") {
+        throw queryStatusError(status, asString(parsed.Message), parsed);
       }
       return normalizeQueryResult(parsed);
     },
@@ -127,6 +152,15 @@ function requireCredentials(config: ProviderRuntimeConfig) {
     throw new PaymentError("AUTH", "缺少 PAYUNi 憑證（MerchantID / HashKey / HashIV）", "payuni");
   }
   return { merchantId, hashKey, hashIv };
+}
+
+function queryStatusError(status: string, message: string | undefined, raw: unknown) {
+  const rawMessage = PAYUNI_QUERY_ERRORS[status] ?? message ?? "未知錯誤";
+  return new PaymentError(mapQueryStatusToCode(status), `${status}: ${rawMessage}`, "payuni", {
+    rawCode: status,
+    rawMessage,
+    raw,
+  });
 }
 
 /** Map a PAYUNi `QUERYxxxxx` status onto a stable {@link PaymentErrorCode}. */
@@ -166,7 +200,24 @@ function generateHashInfo(encryptInfo: string, hashKey: string, hashIv: string):
     .toUpperCase();
 }
 
-function tryDecrypt(encryptedHex: string, hashKey: string, hashIv: string) {
+/** Constant-time check of a response's HashInfo against its EncryptInfo. */
+function verifyHashInfo(
+  encryptInfo: string,
+  hashInfo: string | undefined,
+  hashKey: string,
+  hashIv: string,
+): boolean {
+  if (!hashInfo) return false;
+  const expected = Buffer.from(generateHashInfo(encryptInfo, hashKey, hashIv), "utf8");
+  const actual = Buffer.from(hashInfo.toUpperCase(), "utf8");
+  return expected.length === actual.length && crypto.timingSafeEqual(expected, actual);
+}
+
+function tryDecrypt(
+  encryptedHex: string,
+  hashKey: string,
+  hashIv: string,
+): { value: string; error?: undefined } | { value?: undefined; error: string } {
   try {
     const raw = Buffer.from(encryptedHex, "hex").toString("utf8");
     const [encryptedBase64, tagBase64] = raw.split(":::");
