@@ -312,7 +312,7 @@ const PAYUNI_WALLET_AUTH_TYPES: ReadonlyMap<string, string> = new Map([
 function mapPaymentType(value?: string, authType?: string) {
   switch (value) {
     case "1":
-      return (authType && PAYUNI_WALLET_AUTH_TYPES.get(authType)) ?? "card";
+      return PAYUNI_WALLET_AUTH_TYPES.get(authType ?? "") ?? "card";
     case "2":
       return "atm";
     case "3":
