@@ -24,17 +24,30 @@ describe.skipIf(!live)("PAYUNi live trade-query (sandbox)", () => {
     sandbox: true,
   });
 
-  it("queries an order — returns normalized data, or a mapped PaymentError", async () => {
-    const id = process.env.PAYUNI_QUERY_ID ?? "NONEXISTENT-ORDER";
-    try {
-      const data = await provider.getPayment({ merTradeNo: id });
-      expect(typeof data.status).toBe("string");
-      expect(data.merTradeNo ?? data.tradeNo).toBeTruthy();
-    } catch (err) {
-      // A bogus id should still round-trip signing/encryption and come back as
-      // a normalized, code-bearing error (e.g. QUERY03001 -> NOT_FOUND).
-      expect(isPaymentError(err)).toBe(true);
-      expect((err as PaymentError).rawCode).toBeTruthy();
-    }
-  });
+  it(
+    "queries an order — returns normalized data, or a mapped signed NOT_FOUND PaymentError",
+    { retry: 2, timeout: 30_000 },
+    async () => {
+      const explicitId = process.env.PAYUNI_QUERY_ID;
+      const id = explicitId ?? `paidnope${Math.floor(Date.now() / 1000)}`;
+      try {
+        const data = await provider.getPayment({ merTradeNo: id });
+        expect(typeof data.status).toBe("string");
+        expect(data.merTradeNo ?? data.tradeNo).toBeTruthy();
+      } catch (err) {
+        expect(isPaymentError(err)).toBe(true);
+        const paymentErr = err as PaymentError;
+        expect(paymentErr.rawCode).toBeTruthy();
+        if (!explicitId) {
+          // A bogus id must round-trip HashInfo + GCM verification and come back
+          // as a signed QUERY03001 -> NOT_FOUND, not AUTH or unsigned PROVIDER.
+          expect(paymentErr.code).toBe("NOT_FOUND");
+          expect(paymentErr.rawCode).toBe("QUERY03001");
+        }
+        if (process.env.PAID_DEBUG === "1") {
+          console.error("[payuni] live query error:", paymentErr.toJSON());
+        }
+      }
+    },
+  );
 });
