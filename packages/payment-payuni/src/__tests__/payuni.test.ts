@@ -19,6 +19,8 @@ import {
 import {
   QUERY_FLAT_LINEPAY,
   QUERY_JSON_PAID,
+  QUERY_NOT_FOUND_MER_TRADE_NO,
+  QUERY_NOT_FOUND_TRADE_NO,
   QUERY_QS_JSON_RESULT,
   queryNotFoundPayload,
 } from "./fixtures.js";
@@ -46,6 +48,7 @@ describe("PAYUNi getPayment — success shapes", () => {
   it("treats a blank TradeAmt as unknown (undefined), not 0", async () => {
     const payload = JSON.stringify({
       Status: "SUCCESS",
+      MerID: MERCHANT,
       Result: [{ TradeNo: "UNI9", MerTradeNo: "ORDER-9", TradeStatus: "9", TradeAmt: "" }],
     });
     server.use(http.post(QUERY_URL, () => HttpResponse.json(paySuccess(payload))));
@@ -77,6 +80,7 @@ describe("PAYUNi getPayment — success shapes", () => {
 
   it("normalizes a single-object `Result`, lowercase HashInfo, and no inner Status when outer is SUCCESS", async () => {
     const payload = JSON.stringify({
+      MerID: MERCHANT,
       Result: {
         TradeNo: "UNI10",
         MerTradeNo: "ORDER-10",
@@ -106,6 +110,7 @@ describe("PAYUNi getPayment — success shapes", () => {
   it("normalizes flat payload without Result wrapper and ignores Result[1] entries", async () => {
     const payload = [
       "Status=SUCCESS",
+      `MerID=${MERCHANT}`,
       "Result[0][TradeNo]=UNI11",
       "Result[0][MerTradeNo]=ORDER-11",
       "Result[0][TradeStatus]=2",
@@ -129,6 +134,7 @@ describe("PAYUNi getPayment — success shapes", () => {
   ])("maps TradeStatus %s to %s", async (tradeStatus, expected) => {
     const payload = JSON.stringify({
       Status: "SUCCESS",
+      MerID: MERCHANT,
       Result: [
         {
           TradeNo: "UNI-S",
@@ -173,19 +179,30 @@ describe("PAYUNi getPayment — success shapes", () => {
   });
 
   it("falls back to querystring when Result is invalid JSON or payload starts with malformed brace", async () => {
-    const qsBadResult = "Status=SUCCESS&Result=not-json&TradeNo=UNI12&TradeStatus=1";
+    const qsBadResult = `Status=SUCCESS&MerID=${MERCHANT}&Result=not-json&TradeNo=UNI12&TradeStatus=1`;
     server.use(http.post(QUERY_URL, () => HttpResponse.json(paySuccess(qsBadResult))));
     const d1 = await testProvider().getPayment({ tradeNo: "UNI12" });
     expect(d1.status).toBe("paid");
     expect(d1.method).toBe("unknown");
     expect(d1.tradeNo).toBe("UNI12");
 
-    const malformedJsonBrace = "{bad=1&Status=SUCCESS&TradeNo=UNI13&TradeStatus=1&PaymentType=1";
+    const malformedJsonBrace = `{bad=1&Status=SUCCESS&MerID=${MERCHANT}&TradeNo=UNI13&TradeStatus=1&PaymentType=1`;
     server.use(http.post(QUERY_URL, () => HttpResponse.json(paySuccess(malformedJsonBrace))));
     const d2 = await testProvider().getPayment({ tradeNo: "UNI13" });
     expect(d2.status).toBe("paid");
     expect(d2.method).toBe("card");
     expect(d2.tradeNo).toBe("UNI13");
+  });
+
+  it("accepts signed Result[0].MerID when top-level MerID is omitted", async () => {
+    const payload = JSON.stringify({
+      Status: "SUCCESS",
+      Result: [{ MerID: MERCHANT, TradeNo: "UNI14", MerTradeNo: "ORDER-14", TradeStatus: "1" }],
+    });
+    server.use(http.post(QUERY_URL, () => HttpResponse.json(paySuccess(payload))));
+    const data = await testProvider().getPayment({ merTradeNo: "ORDER-14" });
+    expect(data.status).toBe("paid");
+    expect(data.tradeNo).toBe("UNI14");
   });
 
   it("strips trailing slashes on baseUrl and selects sandbox/production origins", async () => {
@@ -294,6 +311,34 @@ describe("PAYUNi getPayment — request signing", () => {
 });
 
 describe("PAYUNi getPayment — error mapping", () => {
+  it("maps verbatim sandbox QUERY03001 fixtures (MerTradeNo and TradeNo) to NOT_FOUND", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(1797359630 * 1000);
+
+      const merEnvelope = signedEnvelope("QUERY03001", QUERY_NOT_FOUND_MER_TRADE_NO);
+      server.use(http.post(QUERY_URL, () => HttpResponse.json(merEnvelope)));
+      const errMer = await testProvider()
+        .getPayment({ merTradeNo: "paidnope1797359630" })
+        .catch((e) => e);
+      expect(isPaymentError(errMer)).toBe(true);
+      expect((errMer as PaymentError).code).toBe("NOT_FOUND");
+      expect((errMer as PaymentError).rawCode).toBe("QUERY03001");
+      expect((errMer as PaymentError).rawMessage).toBe("查無符合訂單資料");
+      expect((errMer as PaymentError).raw).toEqual(merEnvelope);
+
+      const tradeEnvelope = signedEnvelope("QUERY03001", QUERY_NOT_FOUND_TRADE_NO);
+      server.use(http.post(QUERY_URL, () => HttpResponse.json(tradeEnvelope)));
+      const errTrade = await testProvider()
+        .getPayment({ tradeNo: "1700000000000000001" })
+        .catch((e) => e);
+      expect((errTrade as PaymentError).code).toBe("NOT_FOUND");
+      expect((errTrade as PaymentError).rawCode).toBe("QUERY03001");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("maps a verified, request-correlated QUERY03001 (查無訂單) to NOT_FOUND, preserving raw envelope", async () => {
     // Field-exact sandbox shape: outer and decrypted Status are both QUERY03001,
     // and the decrypted querystring echoes MerID, MerTradeNo, and Timestamp.
@@ -472,6 +517,29 @@ describe("PAYUNi getPayment — error mapping", () => {
       .getPayment({ merTradeNo: "ORDER-B" })
       .catch((e) => e);
     expect((errFallbackCross as PaymentError).code).toBe("PROVIDER");
+
+    const missingMerExplicitPayload = JSON.stringify({
+      Status: "SUCCESS",
+      Result: [{ TradeNo: "UNI-M1", MerTradeNo: "ORDER-M1", TradeStatus: "1" }],
+    });
+    server.use(
+      http.post(QUERY_URL, () => HttpResponse.json(paySuccess(missingMerExplicitPayload))),
+    );
+    const errMissingMerExplicit = await testProvider()
+      .getPayment({ merTradeNo: "ORDER-M1" })
+      .catch((e) => e);
+    expect((errMissingMerExplicit as PaymentError).code).toBe("PROVIDER");
+
+    const missingMerFallbackPayload = JSON.stringify({
+      Result: [{ TradeNo: "UNI-M2", MerTradeNo: "ORDER-M2", TradeStatus: "1" }],
+    });
+    server.use(
+      http.post(QUERY_URL, () => HttpResponse.json(paySuccess(missingMerFallbackPayload))),
+    );
+    const errMissingMerFallback = await testProvider()
+      .getPayment({ merTradeNo: "ORDER-M2" })
+      .catch((e) => e);
+    expect((errMissingMerFallback as PaymentError).code).toBe("PROVIDER");
   });
 
   it("does not report NOT_FOUND from an unsigned outer QUERY03001 alone (including empty string fields)", async () => {
