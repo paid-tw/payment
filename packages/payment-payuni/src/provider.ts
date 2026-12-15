@@ -223,6 +223,7 @@ function matchesQueryResult(
   const first = extractFirstResult(parsed);
   const resultMerId = asString(first?.MerID);
   if (resultMerId !== undefined && resultMerId !== queryContext.merchantId) return false;
+  if (parsedMerId === undefined && resultMerId === undefined) return false;
   if (queryContext.merTradeNo && asString(first?.MerTradeNo) !== queryContext.merTradeNo) {
     return false;
   }
