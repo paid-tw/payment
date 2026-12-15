@@ -2,9 +2,14 @@ import { http, HttpResponse } from "msw";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { isPaymentError, PaymentError, supports } from "@paid-tw/payment";
 import {
+  KEY,
+  IV,
+  MERCHANT,
   parseRequest,
   paySuccess,
   payError,
+  payuniEncrypt,
+  payuniHashInfo,
   QUERY_URL,
   server,
   signedEnvelope,
@@ -62,6 +67,90 @@ describe("PAYUNi getPayment — success shapes", () => {
     expect(data.status).toBe("pending");
     expect(data.method).toBe("atm");
     expect(data.amount).toBe(80);
+  });
+
+  it("normalizes a single-object `Result`, lowercase HashInfo, and no inner Status when outer is SUCCESS", async () => {
+    const payload = JSON.stringify({
+      Result: {
+        TradeNo: "UNI10",
+        MerTradeNo: "ORDER-10",
+        TradeStatus: "0",
+        PaymentType: "3",
+        TradeAmt: "NaN",
+      },
+    });
+    const envelope = paySuccess(payload);
+    server.use(
+      http.post(QUERY_URL, () =>
+        HttpResponse.json({
+          ...envelope,
+          HashInfo: envelope.HashInfo.toLowerCase(),
+        }),
+      ),
+    );
+
+    const data = await testProvider().getPayment({ merTradeNo: "ORDER-10" });
+
+    expect(data.status).toBe("initialized");
+    expect(data.method).toBe("cvs");
+    expect(data.amount).toBeUndefined();
+    expect(data.tradeNo).toBe("UNI10");
+  });
+
+  it("normalizes flat payload without Result wrapper and ignores Result[1] entries", async () => {
+    const payload = [
+      "Status=SUCCESS",
+      "Result[0][TradeNo]=UNI11",
+      "Result[0][MerTradeNo]=ORDER-11",
+      "Result[0][TradeStatus]=2",
+      "Result[0][PaymentType]=11",
+      "Result[1][TradeNo]=UNI-IGNORED",
+    ].join("&");
+    server.use(http.post(QUERY_URL, () => HttpResponse.json(paySuccess(payload))));
+
+    const data = await testProvider().getPayment({ merTradeNo: "ORDER-11" });
+
+    expect(data.status).toBe("failed");
+    expect(data.method).toBe("jkopay");
+    expect(data.tradeNo).toBe("UNI11");
+  });
+
+  it.each([
+    ["3", "canceled"],
+    ["4", "expired"],
+    ["99", "99"],
+    [undefined, "unknown"],
+  ])("maps TradeStatus %s to %s", async (tradeStatus, expected) => {
+    const payload = JSON.stringify({
+      Status: "SUCCESS",
+      Result: [
+        {
+          TradeNo: "UNI-S",
+          MerTradeNo: "ORDER-S",
+          ...(tradeStatus === undefined ? {} : { TradeStatus: tradeStatus }),
+          PaymentType: "99",
+        },
+      ],
+    });
+    server.use(http.post(QUERY_URL, () => HttpResponse.json(paySuccess(payload))));
+
+    const data = await testProvider().getPayment({ merTradeNo: "ORDER-S" });
+
+    expect(data.status).toBe(expected);
+    expect(data.method).toBe("99");
+  });
+
+  it("trims whitespace-padded credentials consistently for signing, hashing, and decryption", async () => {
+    server.use(http.post(QUERY_URL, () => HttpResponse.json(paySuccess(QUERY_JSON_PAID))));
+
+    const data = await testProvider({
+      merchantId: ` ${MERCHANT} `,
+      hashKey: ` ${KEY} `,
+      hashIv: ` ${IV}\n`,
+    }).getPayment({ merTradeNo: "ORDER-123" });
+
+    expect(data.status).toBe("paid");
+    expect(data.merTradeNo).toBe("ORDER-123");
   });
 });
 
@@ -149,15 +238,128 @@ describe("PAYUNi getPayment — error mapping", () => {
     expect((err as PaymentError).code).toBe("AUTH");
   });
 
-  it("rejects an encrypted payload that comes without HashInfo", async () => {
+  it("rejects an encrypted payload that comes without HashInfo or with non-string HashInfo", async () => {
     const { HashInfo: _omit, ...noHash } = paySuccess(QUERY_JSON_PAID);
     server.use(http.post(QUERY_URL, () => HttpResponse.json(noHash)));
+
+    const errMissing = await testProvider()
+      .getPayment({ merTradeNo: "ORDER-123" })
+      .catch((e) => e);
+    expect((errMissing as PaymentError).code).toBe("AUTH");
+
+    server.use(
+      http.post(QUERY_URL, () =>
+        HttpResponse.json({ ...paySuccess(QUERY_JSON_PAID), HashInfo: 12345 }),
+      ),
+    );
+    const errNonString = await testProvider()
+      .getPayment({ merTradeNo: "ORDER-123" })
+      .catch((e) => e);
+    expect((errNonString as PaymentError).code).toBe("AUTH");
+  });
+
+  it("rejects an empty or whitespace decrypted payload under outer SUCCESS", async () => {
+    server.use(http.post(QUERY_URL, () => HttpResponse.json(paySuccess("   "))));
 
     const err = await testProvider()
       .getPayment({ merTradeNo: "ORDER-123" })
       .catch((e) => e);
 
-    expect((err as PaymentError).code).toBe("AUTH");
+    expect((err as PaymentError).code).toBe("PROVIDER");
+  });
+
+  it("rejects outer SUCCESS without EncryptInfo", async () => {
+    server.use(http.post(QUERY_URL, () => HttpResponse.json({ Status: "SUCCESS" })));
+
+    const err = await testProvider()
+      .getPayment({ merTradeNo: "ORDER-123" })
+      .catch((e) => e);
+
+    expect((err as PaymentError).code).toBe("PROVIDER");
+  });
+
+  it("rejects non-JSON or non-object HTTP 200 responses as PROVIDER", async () => {
+    server.use(http.post(QUERY_URL, () => new HttpResponse("<html>bad</html>", { status: 200 })));
+    const errText = await testProvider()
+      .getPayment({ merTradeNo: "ORDER-123" })
+      .catch((e) => e);
+    expect((errText as PaymentError).code).toBe("PROVIDER");
+
+    server.use(http.post(QUERY_URL, () => HttpResponse.json(["unexpected"])));
+    const errArray = await testProvider()
+      .getPayment({ merTradeNo: "ORDER-123" })
+      .catch((e) => e);
+    expect((errArray as PaymentError).code).toBe("PROVIDER");
+  });
+
+  it("rejects decryption failures even when HashInfo matches", async () => {
+    const malformedEncryptInfo = Buffer.from("no-separator", "utf8").toString("hex");
+    server.use(
+      http.post(QUERY_URL, () =>
+        HttpResponse.json({
+          Status: "SUCCESS",
+          EncryptInfo: malformedEncryptInfo,
+          HashInfo: payuniHashInfo(malformedEncryptInfo),
+        }),
+      ),
+    );
+    const errMalformed = await testProvider()
+      .getPayment({ merTradeNo: "ORDER-123" })
+      .catch((e) => e);
+    expect((errMalformed as PaymentError).code).toBe("PROVIDER");
+    expect((errMalformed as PaymentError).message).toContain("invalid_encrypted_format");
+
+    const wrongKeyEncryptInfo = payuniEncrypt(
+      QUERY_JSON_PAID,
+      "99999999999999999999999999999999",
+      IV,
+    );
+    server.use(
+      http.post(QUERY_URL, () =>
+        HttpResponse.json({
+          Status: "SUCCESS",
+          EncryptInfo: wrongKeyEncryptInfo,
+          HashInfo: payuniHashInfo(wrongKeyEncryptInfo),
+        }),
+      ),
+    );
+    const errBadTag = await testProvider()
+      .getPayment({ merTradeNo: "ORDER-123" })
+      .catch((e) => e);
+    expect((errBadTag as PaymentError).code).toBe("PROVIDER");
+  });
+
+  it("maps decrypted non-QUERY03001 error statuses accurately", async () => {
+    server.use(
+      http.post(QUERY_URL, () =>
+        HttpResponse.json(signedEnvelope("QUERY02009", "Status=QUERY02009&Message=expired")),
+      ),
+    );
+    const errValidation = await testProvider()
+      .getPayment({ merTradeNo: "x" })
+      .catch((e) => e);
+    expect((errValidation as PaymentError).code).toBe("VALIDATION");
+
+    server.use(
+      http.post(QUERY_URL, () =>
+        HttpResponse.json(signedEnvelope("QUERY01003", "Status=QUERY01003")),
+      ),
+    );
+    const errDecrypt = await testProvider()
+      .getPayment({ merTradeNo: "x" })
+      .catch((e) => e);
+    expect((errDecrypt as PaymentError).code).toBe("PROVIDER");
+
+    server.use(
+      http.post(QUERY_URL, () =>
+        HttpResponse.json(signedEnvelope("QUERY99999", "Status=QUERY99999")),
+      ),
+    );
+    const errUnknown = await testProvider()
+      .getPayment({ merTradeNo: "x" })
+      .catch((e) => e);
+    expect((errUnknown as PaymentError).code).toBe("PROVIDER");
+    expect((errUnknown as PaymentError).rawMessage).toBe("未知錯誤");
   });
 
   it("does not trust an outer error Status when the payload has no Status", async () => {
@@ -211,11 +413,16 @@ describe("PAYUNi getPayment — validation (no network)", () => {
     expect((err as PaymentError).code).toBe("VALIDATION");
   });
 
-  it("rejects with AUTH when credentials are missing", async () => {
+  it("rejects with AUTH when credentials are missing or whitespace-only", async () => {
     const err = await testProvider({ merchantId: undefined, hashKey: undefined, hashIv: undefined })
       .getPayment({ merTradeNo: "x" })
       .catch((e) => e);
     expect((err as PaymentError).code).toBe("AUTH");
+
+    const errBlank = await testProvider({ merchantId: "   ", hashKey: KEY, hashIv: IV })
+      .getPayment({ merTradeNo: "x" })
+      .catch((e) => e);
+    expect((errBlank as PaymentError).code).toBe("AUTH");
   });
 });
 
