@@ -27,25 +27,40 @@ describe.skipIf(!live)("PAYUNi live trade-query (sandbox)", () => {
   });
 
   it(
-    "queries an order — returns normalized data, or a mapped signed NOT_FOUND PaymentError",
+    "queries an order — returns normalized data for PAYUNI_QUERY_ID, or signed NOT_FOUND",
     LIVE_OPTS,
     async () => {
       const explicitId = process.env.PAYUNI_QUERY_ID;
-      const id = explicitId ?? `paidnope${Math.floor(Date.now() / 1000)}`;
+      if (!explicitId) {
+        const err = await provider
+          .getPayment({ merTradeNo: `paidnope${Math.floor(Date.now() / 1000)}` })
+          .then(
+            () => {
+              throw new Error("expected generated nonexistent MerTradeNo to reject with NOT_FOUND");
+            },
+            (e) => e,
+          );
+        expect(isPaymentError(err)).toBe(true);
+        const paymentErr = err as PaymentError;
+        expect(paymentErr.code).toBe("NOT_FOUND");
+        expect(paymentErr.rawCode).toBe("QUERY03001");
+        if (process.env.PAID_DEBUG === "1") {
+          console.error("[payuni] live query error:", paymentErr.toJSON());
+        }
+        return;
+      }
+
       try {
-        const data = await provider.getPayment({ merTradeNo: id });
+        const data = await provider.getPayment({ merTradeNo: explicitId });
         expect(typeof data.status).toBe("string");
         expect(data.merTradeNo ?? data.tradeNo).toBeTruthy();
       } catch (err) {
         expect(isPaymentError(err)).toBe(true);
         const paymentErr = err as PaymentError;
-        expect(paymentErr.rawCode).toBeTruthy();
-        if (!explicitId) {
-          // A bogus id must round-trip HashInfo + GCM verification and come back
-          // as a signed QUERY03001 -> NOT_FOUND, not AUTH or unsigned PROVIDER.
-          expect(paymentErr.code).toBe("NOT_FOUND");
-          expect(paymentErr.rawCode).toBe("QUERY03001");
-        }
+        // Rejections for an explicit ID must still only pass on signed NOT_FOUND,
+        // never on AUTH or unverified PROVIDER failures.
+        expect(paymentErr.code).toBe("NOT_FOUND");
+        expect(paymentErr.rawCode).toBe("QUERY03001");
         if (process.env.PAID_DEBUG === "1") {
           console.error("[payuni] live query error:", paymentErr.toJSON());
         }
