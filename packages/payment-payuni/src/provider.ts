@@ -87,21 +87,23 @@ export function createPayuniProvider(config: ProviderRuntimeConfig): PaymentProv
         );
       }
 
+      const text = await response.text();
+      if (process.env.PAID_DEBUG === "1") {
+        console.error("[payuni] status:", response.status);
+        console.error("[payuni] response:", text);
+      }
       let result: PayuniQueryResponse;
       try {
-        const body: unknown = await response.json();
+        const body: unknown = JSON.parse(text);
         if (!body || typeof body !== "object" || Array.isArray(body)) {
           throw new Error("expected JSON object");
         }
         result = body as PayuniQueryResponse;
       } catch (err) {
         throw new PaymentError("PROVIDER", "PAYUNi 回應格式無效（非 JSON）", "payuni", {
+          raw: text,
           cause: err,
         });
-      }
-      if (process.env.PAID_DEBUG === "1") {
-        console.error("[payuni] status:", response.status);
-        console.error("[payuni] response:", JSON.stringify(result));
       }
 
       // The outer Status is not signed; only the EncryptInfo payload is (GCM tag
@@ -160,7 +162,7 @@ export function createPayuniProvider(config: ProviderRuntimeConfig): PaymentProv
         );
       }
       if (status !== "SUCCESS") {
-        throw queryStatusError(status, asString(parsed.Message), parsed);
+        throw queryStatusError(status, asString(parsed.Message), result);
       }
       return normalizeQueryResult(parsed);
     },
