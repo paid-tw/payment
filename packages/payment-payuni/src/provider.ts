@@ -45,17 +45,27 @@ export function createPayuniProvider(config: ProviderRuntimeConfig): PaymentProv
     async getPayment(input: GetPaymentRequest): Promise<NormalizedPaymentData> {
       assertSupports("payuni", CAPABILITIES, "GET_PAYMENT");
       const { merchantId, hashKey, hashIv } = requireCredentials(config);
-      if (!input.merTradeNo && !input.tradeNo) {
+      // Snapshot request identifiers before await so post-response correlation
+      // stays immune if the caller mutates `input` while fetch is in flight.
+      const sentMerTradeNo = input.merTradeNo || undefined;
+      const sentTradeNo = input.tradeNo || undefined;
+      if (!sentMerTradeNo && !sentTradeNo) {
         throw new PaymentError("VALIDATION", "PAYUNi 查詢需要提供 MerTradeNo 或 TradeNo", "payuni");
       }
 
-      const requestTimestampSec = Math.floor(Date.now() / 1000);
+      const sentTimestamp = String(Math.floor(Date.now() / 1000));
+      const queryContext: PayuniQueryContext = {
+        merchantId,
+        merTradeNo: sentMerTradeNo,
+        tradeNo: sentTradeNo,
+        timestamp: sentTimestamp,
+      };
       const params = new URLSearchParams({
         MerID: merchantId,
-        Timestamp: String(requestTimestampSec),
+        Timestamp: sentTimestamp,
       });
-      if (input.merTradeNo) params.set("MerTradeNo", input.merTradeNo);
-      if (input.tradeNo) params.set("TradeNo", input.tradeNo);
+      if (sentMerTradeNo) params.set("MerTradeNo", sentMerTradeNo);
+      if (sentTradeNo) params.set("TradeNo", sentTradeNo);
 
       const encryptInfo = encrypt(params.toString(), hashKey, hashIv);
       const hashInfo = generateHashInfo(encryptInfo, hashKey, hashIv);
@@ -152,10 +162,10 @@ export function createPayuniProvider(config: ProviderRuntimeConfig): PaymentProv
         throw new PaymentError("PROVIDER", "PAYUNi 回應缺少可解析資料", "payuni", { raw: result });
       }
       // The decrypted Status wins over the outer one. Without it, only an outer
-      // SUCCESS backed by authenticated order data is accepted.
+      // SUCCESS backed by authenticated order data matching this query is accepted.
       const status =
         asString(parsed.Status) ??
-        (result.Status === "SUCCESS" && hasAuthenticatedOrderData(parsed, merchantId)
+        (result.Status === "SUCCESS" && hasAuthenticatedOrderData(parsed, queryContext)
           ? "SUCCESS"
           : "");
       if (!status) {
@@ -166,17 +176,14 @@ export function createPayuniProvider(config: ProviderRuntimeConfig): PaymentProv
           { rawCode: result.Status, raw: result },
         );
       }
-      if (
-        status === "QUERY03001" &&
-        !matchesNotFoundRequest(parsed, merchantId, input, requestTimestampSec)
-      ) {
+      if (status === "QUERY03001" && !matchesNotFoundRequest(parsed, queryContext)) {
         throw new PaymentError(
           "PROVIDER",
           "PAYUNi 回應查無訂單（QUERY03001）但無法核對請求識別資訊，無法確認",
           "payuni",
           {
             rawCode: status,
-            rawMessage: PAYUNI_QUERY_ERRORS[status] ?? (asString(parsed.Message) || undefined),
+            rawMessage: (asString(parsed.Message) || undefined) ?? PAYUNI_QUERY_ERRORS[status],
             raw: result,
           },
         );
@@ -184,40 +191,70 @@ export function createPayuniProvider(config: ProviderRuntimeConfig): PaymentProv
       if (status !== "SUCCESS") {
         throw queryStatusError(status, asString(parsed.Message), result);
       }
+      if (!matchesQueryResult(parsed, queryContext)) {
+        throw new PaymentError(
+          "PROVIDER",
+          "PAYUNi 回應的訂單資料與查詢請求不符，無法確認",
+          "payuni",
+          {
+            rawCode: result.Status,
+            raw: result,
+          },
+        );
+      }
       return normalizeQueryResult(parsed);
     },
   };
 }
 
-const NOT_FOUND_MAX_CLOCK_SKEW_SEC = 60;
+type PayuniQueryContext = {
+  merchantId: string;
+  merTradeNo?: string;
+  tradeNo?: string;
+  timestamp: string;
+};
 
-function hasAuthenticatedOrderData(parsed: Record<string, unknown>, merchantId: string): boolean {
+function matchesQueryResult(
+  parsed: Record<string, unknown>,
+  queryContext: PayuniQueryContext,
+): boolean {
   const parsedMerId = asString(parsed.MerID);
-  if (parsedMerId !== undefined && parsedMerId !== merchantId) return false;
+  if (parsedMerId !== undefined && parsedMerId !== queryContext.merchantId) return false;
   const first = extractFirstResult(parsed);
-  return Boolean(
-    (asString(first?.TradeNo) || asString(first?.MerTradeNo)) && asString(first?.TradeStatus),
-  );
+  const resultMerId = asString(first?.MerID);
+  if (resultMerId !== undefined && resultMerId !== queryContext.merchantId) return false;
+  if (queryContext.merTradeNo && asString(first?.MerTradeNo) !== queryContext.merTradeNo) {
+    return false;
+  }
+  if (queryContext.tradeNo && asString(first?.TradeNo) !== queryContext.tradeNo) {
+    return false;
+  }
+  return true;
+}
+
+function hasAuthenticatedOrderData(
+  parsed: Record<string, unknown>,
+  queryContext: PayuniQueryContext,
+): boolean {
+  if (!matchesQueryResult(parsed, queryContext)) return false;
+  const first = extractFirstResult(parsed);
+  return Boolean(asString(first?.TradeStatus));
 }
 
 function matchesNotFoundRequest(
   parsed: Record<string, unknown>,
-  merchantId: string,
-  input: GetPaymentRequest,
-  requestTimestampSec: number,
+  queryContext: PayuniQueryContext,
 ): boolean {
-  if (asString(parsed.MerID) !== merchantId) return false;
+  if (asString(parsed.MerID) !== queryContext.merchantId) return false;
   const parsedMerTradeNo = asString(parsed.MerTradeNo);
   const parsedTradeNo = asString(parsed.TradeNo);
-  if (parsedMerTradeNo !== undefined && parsedMerTradeNo !== input.merTradeNo) return false;
-  if (parsedTradeNo !== undefined && parsedTradeNo !== input.tradeNo) return false;
+  if (parsedMerTradeNo !== undefined && parsedMerTradeNo !== queryContext.merTradeNo) return false;
+  if (parsedTradeNo !== undefined && parsedTradeNo !== queryContext.tradeNo) return false;
   const matchedId =
-    (Boolean(input.merTradeNo) && parsedMerTradeNo === input.merTradeNo) ||
-    (Boolean(input.tradeNo) && parsedTradeNo === input.tradeNo);
+    (Boolean(queryContext.merTradeNo) && parsedMerTradeNo === queryContext.merTradeNo) ||
+    (Boolean(queryContext.tradeNo) && parsedTradeNo === queryContext.tradeNo);
   if (!matchedId) return false;
-  const rawTs = asString(parsed.Timestamp);
-  if (!rawTs || !/^\d+$/.test(rawTs)) return false;
-  return Math.abs(Number(rawTs) - requestTimestampSec) <= NOT_FOUND_MAX_CLOCK_SKEW_SEC;
+  return asString(parsed.Timestamp) === queryContext.timestamp;
 }
 
 function requireCredentials(config: ProviderRuntimeConfig) {
@@ -231,7 +268,7 @@ function requireCredentials(config: ProviderRuntimeConfig) {
 }
 
 function queryStatusError(status: string, message: string | undefined, raw: unknown) {
-  const rawMessage = PAYUNI_QUERY_ERRORS[status] ?? (message || undefined) ?? "未知錯誤";
+  const rawMessage = (message || undefined) ?? PAYUNI_QUERY_ERRORS[status] ?? "未知錯誤";
   return new PaymentError(mapQueryStatusToCode(status), `${status}: ${rawMessage}`, "payuni", {
     rawCode: status,
     rawMessage,
