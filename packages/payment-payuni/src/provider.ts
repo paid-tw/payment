@@ -49,9 +49,10 @@ export function createPayuniProvider(config: ProviderRuntimeConfig): PaymentProv
         throw new PaymentError("VALIDATION", "PAYUNi 查詢需要提供 MerTradeNo 或 TradeNo", "payuni");
       }
 
+      const requestTimestampSec = Math.floor(Date.now() / 1000);
       const params = new URLSearchParams({
         MerID: merchantId,
-        Timestamp: String(Math.floor(Date.now() / 1000)),
+        Timestamp: String(requestTimestampSec),
       });
       if (input.merTradeNo) params.set("MerTradeNo", input.merTradeNo);
       if (input.tradeNo) params.set("TradeNo", input.tradeNo);
@@ -151,8 +152,12 @@ export function createPayuniProvider(config: ProviderRuntimeConfig): PaymentProv
         throw new PaymentError("PROVIDER", "PAYUNi 回應缺少可解析資料", "payuni", { raw: result });
       }
       // The decrypted Status wins over the outer one. Without it, only an outer
-      // SUCCESS (with a verified payload to normalize) is accepted.
-      const status = asString(parsed.Status) ?? (result.Status === "SUCCESS" ? "SUCCESS" : "");
+      // SUCCESS backed by authenticated order data is accepted.
+      const status =
+        asString(parsed.Status) ??
+        (result.Status === "SUCCESS" && hasAuthenticatedOrderData(parsed, merchantId)
+          ? "SUCCESS"
+          : "");
       if (!status) {
         throw new PaymentError(
           "PROVIDER",
@@ -161,12 +166,58 @@ export function createPayuniProvider(config: ProviderRuntimeConfig): PaymentProv
           { rawCode: result.Status, raw: result },
         );
       }
+      if (
+        status === "QUERY03001" &&
+        !matchesNotFoundRequest(parsed, merchantId, input, requestTimestampSec)
+      ) {
+        throw new PaymentError(
+          "PROVIDER",
+          "PAYUNi 回應查無訂單（QUERY03001）但無法核對請求識別資訊，無法確認",
+          "payuni",
+          {
+            rawCode: status,
+            rawMessage: PAYUNI_QUERY_ERRORS[status] ?? (asString(parsed.Message) || undefined),
+            raw: result,
+          },
+        );
+      }
       if (status !== "SUCCESS") {
         throw queryStatusError(status, asString(parsed.Message), result);
       }
       return normalizeQueryResult(parsed);
     },
   };
+}
+
+const NOT_FOUND_MAX_CLOCK_SKEW_SEC = 60;
+
+function hasAuthenticatedOrderData(parsed: Record<string, unknown>, merchantId: string): boolean {
+  const parsedMerId = asString(parsed.MerID);
+  if (parsedMerId !== undefined && parsedMerId !== merchantId) return false;
+  const first = extractFirstResult(parsed);
+  return Boolean(
+    (asString(first?.TradeNo) || asString(first?.MerTradeNo)) && asString(first?.TradeStatus),
+  );
+}
+
+function matchesNotFoundRequest(
+  parsed: Record<string, unknown>,
+  merchantId: string,
+  input: GetPaymentRequest,
+  requestTimestampSec: number,
+): boolean {
+  if (asString(parsed.MerID) !== merchantId) return false;
+  const parsedMerTradeNo = asString(parsed.MerTradeNo);
+  const parsedTradeNo = asString(parsed.TradeNo);
+  if (parsedMerTradeNo !== undefined && parsedMerTradeNo !== input.merTradeNo) return false;
+  if (parsedTradeNo !== undefined && parsedTradeNo !== input.tradeNo) return false;
+  const matchedId =
+    (Boolean(input.merTradeNo) && parsedMerTradeNo === input.merTradeNo) ||
+    (Boolean(input.tradeNo) && parsedTradeNo === input.tradeNo);
+  if (!matchedId) return false;
+  const rawTs = asString(parsed.Timestamp);
+  if (!rawTs || !/^\d+$/.test(rawTs)) return false;
+  return Math.abs(Number(rawTs) - requestTimestampSec) <= NOT_FOUND_MAX_CLOCK_SKEW_SEC;
 }
 
 function requireCredentials(config: ProviderRuntimeConfig) {
