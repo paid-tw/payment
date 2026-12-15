@@ -1,5 +1,6 @@
 import { http, HttpResponse } from "msw";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { createPayuniProvider } from "../provider.js";
 import { isPaymentError, PaymentError, supports } from "@paid-tw/payment";
 import {
   KEY,
@@ -152,10 +153,88 @@ describe("PAYUNi getPayment — success shapes", () => {
     expect(data.status).toBe("paid");
     expect(data.merTradeNo).toBe("ORDER-123");
   });
+
+  it("trusts decrypted SUCCESS even when outer Status is an error", async () => {
+    server.use(
+      http.post(QUERY_URL, () =>
+        HttpResponse.json(signedEnvelope("QUERY03001", QUERY_JSON_PAID, "err")),
+      ),
+    );
+
+    const data = await testProvider().getPayment({ merTradeNo: "ORDER-123" });
+
+    expect(data.status).toBe("paid");
+    expect(data.merTradeNo).toBe("ORDER-123");
+  });
+
+  it("falls back to querystring when Result is invalid JSON or payload starts with malformed brace", async () => {
+    const qsBadResult = "Status=SUCCESS&Result=not-json&TradeNo=UNI12&TradeStatus=1";
+    server.use(http.post(QUERY_URL, () => HttpResponse.json(paySuccess(qsBadResult))));
+    const d1 = await testProvider().getPayment({ merTradeNo: "ORDER-12" });
+    expect(d1.status).toBe("paid");
+    expect(d1.method).toBe("unknown");
+    expect(d1.tradeNo).toBe("UNI12");
+
+    const malformedJsonBrace = "{bad=1&Status=SUCCESS&TradeNo=UNI13&TradeStatus=1&PaymentType=1";
+    server.use(http.post(QUERY_URL, () => HttpResponse.json(paySuccess(malformedJsonBrace))));
+    const d2 = await testProvider().getPayment({ merTradeNo: "ORDER-13" });
+    expect(d2.status).toBe("paid");
+    expect(d2.method).toBe("card");
+    expect(d2.tradeNo).toBe("UNI13");
+  });
+
+  it("strips trailing slashes on baseUrl and selects sandbox/production origins", async () => {
+    server.use(http.post(QUERY_URL, () => HttpResponse.json(paySuccess(QUERY_JSON_PAID))));
+    const dTrailing = await testProvider({
+      baseUrl: `${QUERY_URL.replace("/api/trade/query", "")}///`,
+    }).getPayment({
+      merTradeNo: "ORDER-123",
+    });
+    expect(dTrailing.status).toBe("paid");
+
+    server.use(
+      http.post("https://sandbox-api.payuni.com.tw/api/trade/query", () =>
+        HttpResponse.json(paySuccess(QUERY_JSON_PAID)),
+      ),
+      http.post("https://api.payuni.com.tw/api/trade/query", () =>
+        HttpResponse.json(paySuccess(QUERY_JSON_PAID)),
+      ),
+    );
+    const dSandbox = await createPayuniProvider({
+      merchantId: MERCHANT,
+      hashKey: KEY,
+      hashIv: IV,
+      sandbox: true,
+    }).getPayment({ merTradeNo: "ORDER-123" });
+    expect(dSandbox.status).toBe("paid");
+
+    const dProd = await createPayuniProvider({
+      merchantId: MERCHANT,
+      hashKey: KEY,
+      hashIv: IV,
+    }).getPayment({ merTradeNo: "ORDER-123" });
+    expect(dProd.status).toBe("paid");
+  });
+
+  it("logs status, raw response, and decrypted payload when PAID_DEBUG=1", async () => {
+    server.use(http.post(QUERY_URL, () => HttpResponse.json(paySuccess(QUERY_JSON_PAID))));
+    vi.stubEnv("PAID_DEBUG", "1");
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const data = await testProvider().getPayment({ merTradeNo: "ORDER-123" });
+      expect(data.status).toBe("paid");
+      expect(errSpy).toHaveBeenCalledWith("[payuni] status:", 200);
+      expect(errSpy).toHaveBeenCalledWith("[payuni] response:", expect.any(String));
+      expect(errSpy).toHaveBeenCalledWith("[payuni] decrypted:", QUERY_JSON_PAID);
+    } finally {
+      errSpy.mockRestore();
+      vi.unstubAllEnvs();
+    }
+  });
 });
 
 describe("PAYUNi getPayment — request signing", () => {
-  it("sends Version 2.0 + an encrypted, hashed body carrying MerTradeNo", async () => {
+  it("sends Version 2.0 + an encrypted, hashed body carrying MerTradeNo and TradeNo", async () => {
     let captured: ReturnType<typeof parseRequest> | undefined;
     server.use(
       http.post(QUERY_URL, async ({ request }) => {
@@ -164,12 +243,13 @@ describe("PAYUNi getPayment — request signing", () => {
       }),
     );
 
-    await testProvider().getPayment({ merTradeNo: "ORDER-123" });
+    await testProvider().getPayment({ merTradeNo: "ORDER-123", tradeNo: "UNI-999" });
 
     expect(captured?.merId).toBe("TESTMER01");
     expect(captured?.version).toBe("2.0");
     expect(captured?.hashInfo).toMatch(/^[0-9A-F]{64}$/); // SHA-256 hex, upper
     expect(captured?.params.MerTradeNo).toBe("ORDER-123");
+    expect(captured?.params.TradeNo).toBe("UNI-999");
     expect(captured?.params.Timestamp).toMatch(/^\d+$/);
   });
 });
@@ -196,7 +276,7 @@ describe("PAYUNi getPayment — error mapping", () => {
     expect((err as PaymentError).rawMessage).toBe("查無符合訂單資料");
   });
 
-  it("does not report NOT_FOUND from an unsigned outer QUERY03001 alone", async () => {
+  it("does not report NOT_FOUND from an unsigned outer QUERY03001 alone (including empty string fields)", async () => {
     server.use(http.post(QUERY_URL, () => HttpResponse.json(payError("QUERY03001"))));
 
     const err = await testProvider()
@@ -205,6 +285,46 @@ describe("PAYUNi getPayment — error mapping", () => {
 
     expect((err as PaymentError).code).toBe("PROVIDER");
     expect((err as PaymentError).rawCode).toBe("QUERY03001");
+    expect((err as PaymentError).rawMessage).toBe("查無符合訂單資料");
+
+    server.use(
+      http.post(QUERY_URL, () =>
+        HttpResponse.json({
+          Status: "QUERY03001",
+          MerID: MERCHANT,
+          Version: "2.0",
+          EncryptInfo: "",
+          HashInfo: "",
+        }),
+      ),
+    );
+    const errEmptyStrings = await testProvider()
+      .getPayment({ merTradeNo: "NOPE" })
+      .catch((e) => e);
+    expect((errEmptyStrings as PaymentError).code).toBe("PROVIDER");
+    expect((errEmptyStrings as PaymentError).rawCode).toBe("QUERY03001");
+  });
+
+  it("maps observed real gateway DEF01005 (unknown merchant with empty EncryptInfo/HashInfo) to AUTH", async () => {
+    server.use(
+      http.post(QUERY_URL, () =>
+        HttpResponse.json({
+          Status: "DEF01005",
+          MerID: "TESTMER01",
+          Version: "2.0",
+          EncryptInfo: "",
+          HashInfo: "",
+        }),
+      ),
+    );
+
+    const err = await testProvider({ merchantId: "TESTMER01" })
+      .getPayment({ merTradeNo: "NOPE" })
+      .catch((e) => e);
+
+    expect((err as PaymentError).code).toBe("AUTH");
+    expect((err as PaymentError).rawCode).toBe("DEF01005");
+    expect((err as PaymentError).rawMessage).toBe("查無符合商店資料");
   });
 
   it("takes the decrypted Status over the outer one", async () => {
@@ -224,7 +344,7 @@ describe("PAYUNi getPayment — error mapping", () => {
     expect((err as PaymentError).code).toBe("NOT_FOUND");
   });
 
-  it("rejects a payload whose HashInfo does not match, before decrypting", async () => {
+  it("rejects a payload whose HashInfo does not match (same or different length), before decrypting", async () => {
     server.use(
       http.post(QUERY_URL, () =>
         HttpResponse.json({ ...paySuccess(QUERY_JSON_PAID), HashInfo: "0".repeat(64) }),
@@ -236,6 +356,16 @@ describe("PAYUNi getPayment — error mapping", () => {
       .catch((e) => e);
 
     expect((err as PaymentError).code).toBe("AUTH");
+
+    server.use(
+      http.post(QUERY_URL, () =>
+        HttpResponse.json({ ...paySuccess(QUERY_JSON_PAID), HashInfo: "short" }),
+      ),
+    );
+    const errShort = await testProvider()
+      .getPayment({ merTradeNo: "ORDER-123" })
+      .catch((e) => e);
+    expect((errShort as PaymentError).code).toBe("AUTH");
   });
 
   it("rejects an encrypted payload that comes without HashInfo or with non-string HashInfo", async () => {
@@ -258,7 +388,7 @@ describe("PAYUNi getPayment — error mapping", () => {
     expect((errNonString as PaymentError).code).toBe("AUTH");
   });
 
-  it("rejects an empty or whitespace decrypted payload under outer SUCCESS", async () => {
+  it("rejects an empty or whitespace decrypted payload or empty inner Status under outer SUCCESS", async () => {
     server.use(http.post(QUERY_URL, () => HttpResponse.json(paySuccess("   "))));
 
     const err = await testProvider()
@@ -266,9 +396,19 @@ describe("PAYUNi getPayment — error mapping", () => {
       .catch((e) => e);
 
     expect((err as PaymentError).code).toBe("PROVIDER");
+
+    server.use(
+      http.post(QUERY_URL, () =>
+        HttpResponse.json(paySuccess(JSON.stringify({ Status: "", Result: [] }))),
+      ),
+    );
+    const errEmptyStatus = await testProvider()
+      .getPayment({ merTradeNo: "ORDER-123" })
+      .catch((e) => e);
+    expect((errEmptyStatus as PaymentError).code).toBe("PROVIDER");
   });
 
-  it("rejects outer SUCCESS without EncryptInfo", async () => {
+  it("rejects outer SUCCESS without EncryptInfo (missing or empty string)", async () => {
     server.use(http.post(QUERY_URL, () => HttpResponse.json({ Status: "SUCCESS" })));
 
     const err = await testProvider()
@@ -276,6 +416,14 @@ describe("PAYUNi getPayment — error mapping", () => {
       .catch((e) => e);
 
     expect((err as PaymentError).code).toBe("PROVIDER");
+
+    server.use(
+      http.post(QUERY_URL, () => HttpResponse.json({ Status: "SUCCESS", EncryptInfo: "" })),
+    );
+    const errEmpty = await testProvider()
+      .getPayment({ merTradeNo: "ORDER-123" })
+      .catch((e) => e);
+    expect((errEmpty as PaymentError).code).toBe("PROVIDER");
   });
 
   it("rejects non-JSON or non-object HTTP 200 responses as PROVIDER", async () => {
