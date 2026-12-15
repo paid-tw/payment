@@ -305,7 +305,7 @@ describe("PAYUNi getPayment — error mapping", () => {
     expect((errEmptyStrings as PaymentError).rawCode).toBe("QUERY03001");
   });
 
-  it("maps observed real gateway DEF01005 (unknown merchant with empty EncryptInfo/HashInfo) to AUTH", async () => {
+  it("maps observed real gateway DEF01005/DEF01007/DEF01002 codes accurately", async () => {
     server.use(
       http.post(QUERY_URL, () =>
         HttpResponse.json({
@@ -325,6 +325,28 @@ describe("PAYUNi getPayment — error mapping", () => {
     expect((err as PaymentError).code).toBe("AUTH");
     expect((err as PaymentError).rawCode).toBe("DEF01005");
     expect((err as PaymentError).rawMessage).toBe("查無符合商店資料");
+
+    server.use(
+      http.post(QUERY_URL, () =>
+        HttpResponse.json(signedEnvelope("DEF01007", "Status=DEF01007&Message=Hash比對不符合")),
+      ),
+    );
+    const errHash = await testProvider()
+      .getPayment({ merTradeNo: "NOPE" })
+      .catch((e) => e);
+    expect((errHash as PaymentError).code).toBe("AUTH");
+    expect((errHash as PaymentError).rawCode).toBe("DEF01007");
+
+    server.use(
+      http.post(QUERY_URL, () =>
+        HttpResponse.json(signedEnvelope("DEF01002", "Status=DEF01002&Message=資料解密失敗")),
+      ),
+    );
+    const errDecrypt = await testProvider()
+      .getPayment({ merTradeNo: "NOPE" })
+      .catch((e) => e);
+    expect((errDecrypt as PaymentError).code).toBe("PROVIDER");
+    expect((errDecrypt as PaymentError).rawCode).toBe("DEF01002");
   });
 
   it("takes the decrypted Status over the outer one", async () => {

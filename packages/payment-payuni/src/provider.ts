@@ -192,9 +192,11 @@ function mapQueryStatusToCode(status: string): PaymentErrorCode {
     case "QUERY01002": // 資料 HASH 比對不符合
     case "QUERY01005": // 查無符合商店資料
     case "DEF01005": // 查無符合商店資料（實測沙盒／正式區回傳碼）
+    case "DEF01007": // Hash 比對不符合（實測沙盒回傳碼）
       return "AUTH";
     case "QUERY01003": // 資料解密失敗
     case "QUERY01004": // 解密資料不存在
+    case "DEF01002": // 資料解密失敗（實測沙盒回傳碼）
       return "PROVIDER";
     case "QUERY03001": // 查無符合訂單資料
       return "NOT_FOUND";
@@ -401,7 +403,9 @@ function asNumber(input: unknown): number | undefined {
 }
 
 const PAYUNI_QUERY_ERRORS: Record<string, string> = {
+  DEF01002: "資料解密失敗",
   DEF01005: "查無符合商店資料",
+  DEF01007: "Hash比對不符合",
   QUERY01001: "未有商店代號",
   QUERY01002: "資料 HASH 比對不符合",
   QUERY01003: "資料解密失敗",
