@@ -186,11 +186,12 @@ function queryStatusError(status: string, message: string | undefined, raw: unkn
   });
 }
 
-/** Map a PAYUNi `QUERYxxxxx` status onto a stable {@link PaymentErrorCode}. */
+/** Map a PAYUNi `QUERYxxxxx` / gateway `DEF01xxx` status onto a stable {@link PaymentErrorCode}. */
 function mapQueryStatusToCode(status: string): PaymentErrorCode {
   switch (status) {
     case "QUERY01002": // 資料 HASH 比對不符合
     case "QUERY01005": // 查無符合商店資料
+    case "DEF01005": // 查無符合商店資料（實測沙盒／正式區回傳碼）
       return "AUTH";
     case "QUERY01003": // 資料解密失敗
     case "QUERY01004": // 解密資料不存在
@@ -400,6 +401,7 @@ function asNumber(input: unknown): number | undefined {
 }
 
 const PAYUNI_QUERY_ERRORS: Record<string, string> = {
+  DEF01005: "查無符合商店資料",
   QUERY01001: "未有商店代號",
   QUERY01002: "資料 HASH 比對不符合",
   QUERY01003: "資料解密失敗",
