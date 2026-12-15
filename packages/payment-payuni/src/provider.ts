@@ -87,7 +87,18 @@ export function createPayuniProvider(config: ProviderRuntimeConfig): PaymentProv
         );
       }
 
-      const result = (await response.json()) as PayuniQueryResponse;
+      let result: PayuniQueryResponse;
+      try {
+        const body: unknown = await response.json();
+        if (!body || typeof body !== "object" || Array.isArray(body)) {
+          throw new Error("expected JSON object");
+        }
+        result = body as PayuniQueryResponse;
+      } catch (err) {
+        throw new PaymentError("PROVIDER", "PAYUNi 回應格式無效（非 JSON）", "payuni", {
+          cause: err,
+        });
+      }
       if (process.env.PAID_DEBUG === "1") {
         console.error("[payuni] status:", response.status);
         console.error("[payuni] response:", JSON.stringify(result));
@@ -95,7 +106,7 @@ export function createPayuniProvider(config: ProviderRuntimeConfig): PaymentProv
 
       // The outer Status is not signed; only the EncryptInfo payload is (GCM tag
       // + HashInfo). Conclusions about the order come from the verified payload.
-      if (!result.EncryptInfo) {
+      if (typeof result.EncryptInfo !== "string" || !result.EncryptInfo) {
         if (result.Status === "QUERY03001") {
           // A "not found" nobody signed. The sandbox sends QUERY03001 with an
           // encrypted payload, so a bare one cannot be confirmed.
@@ -103,7 +114,11 @@ export function createPayuniProvider(config: ProviderRuntimeConfig): PaymentProv
             "PROVIDER",
             "PAYUNi 回應查無訂單（QUERY03001）但沒有可驗證的加密內容，無法確認",
             "payuni",
-            { rawCode: result.Status, rawMessage: result.Message, raw: result },
+            {
+              rawCode: result.Status,
+              rawMessage: result.Message || PAYUNI_QUERY_ERRORS.QUERY03001,
+              raw: result,
+            },
           );
         }
         if (result.Status && result.Status !== "SUCCESS") {
@@ -125,8 +140,14 @@ export function createPayuniProvider(config: ProviderRuntimeConfig): PaymentProv
           raw: result,
         });
       }
+      if (process.env.PAID_DEBUG === "1") {
+        console.error("[payuni] decrypted:", decrypted.value);
+      }
 
       const parsed = parseDecryptedPayload(decrypted.value);
+      if (Object.keys(parsed).length === 0) {
+        throw new PaymentError("PROVIDER", "PAYUNi 回應缺少可解析資料", "payuni", { raw: result });
+      }
       // The decrypted Status wins over the outer one. Without it, only an outer
       // SUCCESS (with a verified payload to normalize) is accepted.
       const status = asString(parsed.Status) ?? (result.Status === "SUCCESS" ? "SUCCESS" : "");
@@ -147,7 +168,9 @@ export function createPayuniProvider(config: ProviderRuntimeConfig): PaymentProv
 }
 
 function requireCredentials(config: ProviderRuntimeConfig) {
-  const { merchantId, hashKey, hashIv } = config;
+  const merchantId = config.merchantId?.trim();
+  const hashKey = config.hashKey?.trim();
+  const hashIv = config.hashIv?.trim();
   if (!merchantId || !hashKey || !hashIv) {
     throw new PaymentError("AUTH", "缺少 PAYUNi 憑證（MerchantID / HashKey / HashIV）", "payuni");
   }
@@ -155,7 +178,7 @@ function requireCredentials(config: ProviderRuntimeConfig) {
 }
 
 function queryStatusError(status: string, message: string | undefined, raw: unknown) {
-  const rawMessage = PAYUNI_QUERY_ERRORS[status] ?? message ?? "未知錯誤";
+  const rawMessage = PAYUNI_QUERY_ERRORS[status] ?? (message || undefined) ?? "未知錯誤";
   return new PaymentError(mapQueryStatusToCode(status), `${status}: ${rawMessage}`, "payuni", {
     rawCode: status,
     rawMessage,
@@ -183,8 +206,8 @@ function mapQueryStatusToCode(status: string): PaymentErrorCode {
 }
 
 function encrypt(data: string, hashKey: string, hashIv: string): string {
-  const key = Buffer.from(hashKey.trim(), "utf8");
-  const iv = Buffer.from(hashIv.trim(), "utf8");
+  const key = Buffer.from(hashKey, "utf8");
+  const iv = Buffer.from(hashIv, "utf8");
   const cipher = crypto.createCipheriv("aes-256-gcm", key, iv);
   const encrypted = Buffer.concat([cipher.update(data, "utf8"), cipher.final()]);
   const tag = cipher.getAuthTag();
@@ -203,11 +226,11 @@ function generateHashInfo(encryptInfo: string, hashKey: string, hashIv: string):
 /** Constant-time check of a response's HashInfo against its EncryptInfo. */
 function verifyHashInfo(
   encryptInfo: string,
-  hashInfo: string | undefined,
+  hashInfo: unknown,
   hashKey: string,
   hashIv: string,
 ): boolean {
-  if (!hashInfo) return false;
+  if (typeof hashInfo !== "string" || !hashInfo) return false;
   const expected = Buffer.from(generateHashInfo(encryptInfo, hashKey, hashIv), "utf8");
   const actual = Buffer.from(hashInfo.toUpperCase(), "utf8");
   return expected.length === actual.length && crypto.timingSafeEqual(expected, actual);
@@ -224,8 +247,8 @@ function tryDecrypt(
     if (!encryptedBase64 || !tagBase64) {
       return { error: "invalid_encrypted_format" };
     }
-    const key = Buffer.from(hashKey.trim(), "utf8");
-    const iv = Buffer.from(hashIv.trim(), "utf8");
+    const key = Buffer.from(hashKey, "utf8");
+    const iv = Buffer.from(hashIv, "utf8");
     const decipher = crypto.createDecipheriv("aes-256-gcm", key, iv);
     decipher.setAuthTag(Buffer.from(tagBase64, "base64"));
     const decrypted = Buffer.concat([
