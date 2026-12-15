@@ -2,7 +2,12 @@ import { http, HttpResponse } from "msw";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { isPaymentError, PaymentError, supports } from "@paid-tw/payment";
 import { parseRequest, paySuccess, payError, QUERY_URL, server, testProvider } from "./server.js";
-import { QUERY_FLAT_LINEPAY, QUERY_JSON_PAID, QUERY_QS_JSON_RESULT } from "./fixtures.js";
+import {
+  QUERY_FLAT_LINEPAY,
+  QUERY_JSON_PAID,
+  QUERY_QS_JSON_RESULT,
+  queryWalletPaid,
+} from "./fixtures.js";
 
 beforeAll(() => server.listen({ onUnhandledRequest: "error" }));
 afterEach(() => server.resetHandlers());
@@ -54,6 +59,52 @@ describe("PAYUNi getPayment — success shapes", () => {
     expect(data.status).toBe("pending");
     expect(data.method).toBe("atm");
     expect(data.amount).toBe(80);
+  });
+});
+
+describe("PAYUNi getPayment — wallets (PaymentType 1 + AuthType)", () => {
+  it.each([
+    ["4", "applepay"],
+    ["5", "googlepay"],
+    ["6", "samsungpay"],
+    ["8", "clicktopay"],
+  ])("AuthType %s is reported as %s, not card", async (authType, method) => {
+    server.use(
+      http.post(QUERY_URL, () => HttpResponse.json(paySuccess(queryWalletPaid(authType)))),
+    );
+    const data = await testProvider().getPayment({ merTradeNo: "ORDER-321" });
+    expect(data.status).toBe("paid");
+    expect(data.method).toBe(method);
+    expect((data.raw as Record<string, unknown>).AuthType).toBe(authType);
+  });
+
+  it.each([["1"], ["2"], ["3"], ["7"], ["99"], ["constructor"], [undefined]])(
+    "AuthType %s stays card",
+    async (authType) => {
+      server.use(
+        http.post(QUERY_URL, () => HttpResponse.json(paySuccess(queryWalletPaid(authType)))),
+      );
+      const data = await testProvider().getPayment({ merTradeNo: "ORDER-321" });
+      expect(data.method).toBe("card");
+    },
+  );
+
+  it("ignores AuthType when PaymentType is not card", async () => {
+    const payload = JSON.stringify({
+      Status: "SUCCESS",
+      Result: [
+        {
+          TradeNo: "UNI8",
+          MerTradeNo: "ORDER-8",
+          TradeStatus: "1",
+          PaymentType: "2",
+          AuthType: "4",
+        },
+      ],
+    });
+    server.use(http.post(QUERY_URL, () => HttpResponse.json(paySuccess(payload))));
+    const data = await testProvider().getPayment({ merTradeNo: "ORDER-8" });
+    expect(data.method).toBe("atm");
   });
 });
 
