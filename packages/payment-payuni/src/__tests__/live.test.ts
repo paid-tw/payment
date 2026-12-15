@@ -16,6 +16,8 @@ import { isPaymentError, PaymentError } from "@paid-tw/payment";
  */
 const live = process.env.PAYUNI_LIVE === "1";
 
+const LIVE_OPTS = { retry: 2, timeout: 30_000 } as const;
+
 describe.skipIf(!live)("PAYUNi live trade-query (sandbox)", () => {
   const provider = createPayuniProvider({
     merchantId: process.env.PAYUNI_MERCHANT_ID,
@@ -26,7 +28,7 @@ describe.skipIf(!live)("PAYUNi live trade-query (sandbox)", () => {
 
   it(
     "queries an order — returns normalized data, or a mapped signed NOT_FOUND PaymentError",
-    { retry: 2, timeout: 30_000 },
+    LIVE_OPTS,
     async () => {
       const explicitId = process.env.PAYUNI_QUERY_ID;
       const id = explicitId ?? `paidnope${Math.floor(Date.now() / 1000)}`;
@@ -50,4 +52,83 @@ describe.skipIf(!live)("PAYUNi live trade-query (sandbox)", () => {
       }
     },
   );
+
+  it("queries by nonexistent tradeNo -> signed QUERY03001 (NOT_FOUND)", LIVE_OPTS, async () => {
+    const err = await provider.getPayment({ tradeNo: "1700000000000000001" }).then(
+      () => {
+        throw new Error("expected nonexistent TradeNo to reject with NOT_FOUND");
+      },
+      (e) => e,
+    );
+    expect(isPaymentError(err)).toBe(true);
+    expect((err as PaymentError).code).toBe("NOT_FOUND");
+    expect((err as PaymentError).rawCode).toBe("QUERY03001");
+  });
+
+  it("rejects overlong MerTradeNo -> signed QUERY02003 (VALIDATION)", LIVE_OPTS, async () => {
+    const err = await provider.getPayment({ merTradeNo: "A".repeat(40) }).then(
+      () => {
+        throw new Error("expected overlong MerTradeNo to reject with VALIDATION");
+      },
+      (e) => e,
+    );
+    expect(isPaymentError(err)).toBe(true);
+    expect((err as PaymentError).code).toBe("VALIDATION");
+    expect((err as PaymentError).rawCode).toBe("QUERY02003");
+  });
+
+  it(
+    "rejects invalid characters in MerTradeNo -> signed QUERY02004 (VALIDATION)",
+    LIVE_OPTS,
+    async () => {
+      const err = await provider.getPayment({ merTradeNo: "BAD!@#$" }).then(
+        () => {
+          throw new Error("expected invalid MerTradeNo to reject with VALIDATION");
+        },
+        (e) => e,
+      );
+      expect(isPaymentError(err)).toBe(true);
+      expect((err as PaymentError).code).toBe("VALIDATION");
+      expect((err as PaymentError).rawCode).toBe("QUERY02004");
+    },
+  );
+
+  it("rejects wrong HashKey with real MerID -> AUTH", LIVE_OPTS, async () => {
+    const badKeyProvider = createPayuniProvider({
+      merchantId: process.env.PAYUNI_MERCHANT_ID,
+      hashKey: "0".repeat(32),
+      hashIv: process.env.PAYUNI_HASH_IV,
+      sandbox: true,
+    });
+    const err = await badKeyProvider
+      .getPayment({ merTradeNo: `paidnope${Math.floor(Date.now() / 1000)}` })
+      .then(
+        () => {
+          throw new Error("expected wrong HashKey to reject with AUTH");
+        },
+        (e) => e,
+      );
+    expect(isPaymentError(err)).toBe(true);
+    expect((err as PaymentError).code).toBe("AUTH");
+  });
+
+  it("rejects unknown MerID -> DEF01005 (AUTH)", LIVE_OPTS, async () => {
+    const unknownMerchantProvider = createPayuniProvider({
+      merchantId: "TESTMER01",
+      hashKey: process.env.PAYUNI_HASH_KEY,
+      hashIv: process.env.PAYUNI_HASH_IV,
+      sandbox: true,
+    });
+    const err = await unknownMerchantProvider
+      .getPayment({ merTradeNo: `paidnope${Math.floor(Date.now() / 1000)}` })
+      .then(
+        () => {
+          throw new Error("expected unknown MerID to reject with AUTH");
+        },
+        (e) => e,
+      );
+    expect(isPaymentError(err)).toBe(true);
+    expect((err as PaymentError).code).toBe("AUTH");
+    expect((err as PaymentError).rawCode).toBe("DEF01005");
+  });
 });
