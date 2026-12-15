@@ -58,3 +58,26 @@ export const QUERY_QS_JSON_RESULT = [
     ]),
   )}`,
 ].join("&");
+
+/**
+ * Field-exact `QUERY03001` decrypted querystring captured from PAYUNi sandbox
+ * (`POST /api/trade/query`, 2026-12-15), substituting only request-dependent
+ * values (`MerID`, `MerTradeNo` / `TradeNo`, `Timestamp`).
+ */
+export function queryNotFoundPayload(fields: {
+  merId: string;
+  merTradeNo?: string;
+  tradeNo?: string;
+  timestamp: string;
+  message?: string;
+}): string {
+  const params = new URLSearchParams({
+    Status: "QUERY03001",
+    Message: fields.message ?? "查無符合訂單資料",
+    MerID: fields.merId,
+  });
+  if (fields.merTradeNo !== undefined) params.set("MerTradeNo", fields.merTradeNo);
+  if (fields.tradeNo !== undefined) params.set("TradeNo", fields.tradeNo);
+  params.set("Timestamp", fields.timestamp);
+  return params.toString();
+}
