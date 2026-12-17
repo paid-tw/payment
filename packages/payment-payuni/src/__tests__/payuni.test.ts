@@ -1067,13 +1067,10 @@ describe("PAYUNi getPayment — validation (no network)", () => {
 });
 
 describe("PAYUNi capabilities", () => {
-  it("declares CREATE_PAYMENT + GET_PAYMENT; refund rejects as UNSUPPORTED", async () => {
+  it("declares create, get and refund", () => {
     const provider = testProvider();
-    expect(supports(provider.capabilities, "GET_PAYMENT")).toBe(true);
     expect(supports(provider.capabilities, "CREATE_PAYMENT")).toBe(true);
-    expect(supports(provider.capabilities, "REFUND_PAYMENT")).toBe(false);
-
-    const refundErr = await provider.refundPayment({ orderId: "o" }).catch((e) => e);
-    expect((refundErr as PaymentError).code).toBe("UNSUPPORTED");
+    expect(supports(provider.capabilities, "GET_PAYMENT")).toBe(true);
+    expect(supports(provider.capabilities, "REFUND_PAYMENT")).toBe(true);
   });
 });

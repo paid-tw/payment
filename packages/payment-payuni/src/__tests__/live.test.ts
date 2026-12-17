@@ -175,4 +175,36 @@ describe.skipIf(!live)("PAYUNi live trade-query (sandbox)", () => {
       }
     },
   );
+
+  it(
+    "trade/close (refund, capture, cancelCapture, cancelRefund) on nonexistent TradeNo -> CLOSE03001 (NOT_FOUND)",
+    LIVE_OPTS,
+    async () => {
+      const target = { tradeNo: "1700000000000000001", amount: 100 };
+      const results = await Promise.all([
+        provider.refundPayment({ orderId: "nonexistent", ...target }).catch((e) => e),
+        provider.capturePayment(target).catch((e) => e),
+        provider.cancelCapture(target).catch((e) => e),
+        provider.cancelRefund(target).catch((e) => e),
+      ]);
+      for (const err of results) {
+        expect(isPaymentError(err)).toBe(true);
+        expect((err as PaymentError).code).toBe("NOT_FOUND");
+        expect((err as PaymentError).rawCode).toBe("CLOSE03001");
+      }
+    },
+  );
+
+  it(
+    "trade/cancel (cancelAuthorization) on nonexistent TradeNo -> CANCEL03001 (NOT_FOUND)",
+    LIVE_OPTS,
+    async () => {
+      const err = await provider
+        .cancelAuthorization({ tradeNo: "1700000000000000001" })
+        .catch((e) => e);
+      expect(isPaymentError(err)).toBe(true);
+      expect((err as PaymentError).code).toBe("NOT_FOUND");
+      expect((err as PaymentError).rawCode).toBe("CANCEL03001");
+    },
+  );
 });

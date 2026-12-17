@@ -7,9 +7,13 @@ export {
   PAYUNI_UPP_VERSION,
 } from "./provider.js";
 export type {
+  PayuniCancelAuthorizationInput,
   PayuniCheckoutForm,
   PayuniCreatePaymentInput,
+  PayuniCreditCloseInput,
   PayuniProvider,
+  PayuniRefundInput,
+  PayuniTradeActionResult,
   PayuniUppFields,
 } from "./provider.js";
 export {
