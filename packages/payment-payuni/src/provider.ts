@@ -176,10 +176,10 @@ export function createPayuniProvider(config: ProviderRuntimeConfig): PayuniProvi
           "payuni",
         );
       }
-      if (!MER_TRADE_NO.test(input.orderId)) {
+      if (typeof input.orderId !== "string" || !MER_TRADE_NO.test(input.orderId)) {
         throw new PaymentError(
           "VALIDATION",
-          `PAYUNi MerTradeNo 需為 1-25 碼英數字、底線或連字號（收到 "${input.orderId}"）`,
+          `PAYUNi MerTradeNo 需為 1-25 碼英數字、底線或連字號（收到 "${String(input.orderId)}"）`,
           "payuni",
         );
       }
@@ -1012,6 +1012,13 @@ function requireCredentials(config: ProviderRuntimeConfig) {
   const hashIv = config.hashIv?.trim();
   if (!merchantId || !hashKey || !hashIv) {
     throw new PaymentError("AUTH", "缺少 PAYUNi 憑證（MerchantID / HashKey / HashIV）", "payuni");
+  }
+  if (Buffer.byteLength(hashKey, "utf8") !== 32 || Buffer.byteLength(hashIv, "utf8") !== 16) {
+    throw new PaymentError(
+      "AUTH",
+      "PAYUNi 憑證長度無效（HashKey 需 32 bytes、HashIV 需 16 bytes）",
+      "payuni",
+    );
   }
   return { merchantId, hashKey, hashIv };
 }

@@ -88,6 +88,13 @@ export function verifyPayuniPaymentNotify(
   if (!hashKey || !hashIv) {
     throw new PaymentError("AUTH", "缺少 PAYUNi 憑證（HashKey / HashIV）", "payuni");
   }
+  if (Buffer.byteLength(hashKey, "utf8") !== 32 || Buffer.byteLength(hashIv, "utf8") !== 16) {
+    throw new PaymentError(
+      "AUTH",
+      "PAYUNi 憑證長度無效（HashKey 需 32 bytes、HashIV 需 16 bytes）",
+      "payuni",
+    );
+  }
 
   const envelope = coercePayuniNotifyBody(input);
   const encryptInfo = envelope.EncryptInfo;

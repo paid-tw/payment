@@ -96,4 +96,13 @@ describe("PAYUNi crypto — rejects what it cannot authenticate", () => {
     const truncated = Buffer.from(`${data}:::${short}`, "utf8").toString("hex");
     expect(() => payuniDecrypt(truncated, KEY, IV)).toThrow(/invalid_auth_tag_length/);
   });
+
+  it("throws when HashKey is not 32 bytes or HashIV is not 16 bytes", () => {
+    expect(() => payuniEncrypt(PLAIN, "short-key", IV)).toThrow(/invalid_hash_key_length/);
+    expect(() => payuniDecrypt(ENCRYPT_INFO, "short-key", IV)).toThrow(/invalid_hash_key_length/);
+    expect(() => payuniEncrypt(PLAIN, KEY, "short-iv-12b")).toThrow(/invalid_hash_iv_length/);
+    expect(() => payuniDecrypt(ENCRYPT_INFO, KEY, "short-iv-12b")).toThrow(
+      /invalid_hash_iv_length/,
+    );
+  });
 });

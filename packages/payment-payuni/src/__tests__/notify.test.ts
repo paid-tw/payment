@@ -216,10 +216,18 @@ describe("PAYUNi notify — rejects what it cannot authenticate", () => {
     );
   });
 
-  it("rejects missing credentials (AUTH)", () => {
+  it("rejects missing or invalid-length credentials (AUTH)", () => {
     const err = fail(() =>
       verifyPayuniPaymentNotify(notifyBody(NOTIFY_CARD_PAID), { hashKey: "", hashIv: IV }),
     );
     expect(err.code).toBe("AUTH");
+
+    const badIv = fail(() =>
+      verifyPayuniPaymentNotify(notifyBody(NOTIFY_CARD_PAID), {
+        hashKey: KEY,
+        hashIv: "short-iv-12b",
+      }),
+    );
+    expect(badIv.code).toBe("AUTH");
   });
 });

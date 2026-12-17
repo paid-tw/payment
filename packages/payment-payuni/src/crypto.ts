@@ -13,6 +13,8 @@ import crypto from "node:crypto";
  */
 
 const GCM_TAG_BYTES = 16;
+const HASH_KEY_BYTES = 32;
+const HASH_IV_BYTES = 16;
 
 export function payuniEncrypt(plain: string, hashKey: string, hashIv: string): string {
   const cipher = crypto.createCipheriv("aes-256-gcm", key(hashKey), iv(hashIv));
@@ -98,9 +100,17 @@ export function buildQuery(fields: Record<string, string | number | undefined>):
 }
 
 function key(hashKey: string): Buffer {
-  return Buffer.from(hashKey.trim(), "utf8");
+  const buf = Buffer.from(hashKey.trim(), "utf8");
+  if (buf.length !== HASH_KEY_BYTES) {
+    throw new Error("invalid_hash_key_length");
+  }
+  return buf;
 }
 
 function iv(hashIv: string): Buffer {
-  return Buffer.from(hashIv.trim(), "utf8");
+  const buf = Buffer.from(hashIv.trim(), "utf8");
+  if (buf.length !== HASH_IV_BYTES) {
+    throw new Error("invalid_hash_iv_length");
+  }
+  return buf;
 }

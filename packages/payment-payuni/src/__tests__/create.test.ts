@@ -121,6 +121,11 @@ describe("PAYUNi createPayment — validation (no network)", () => {
     expect((await reject({ orderId }))?.code).toBe("VALIDATION");
   });
 
+  it("rejects omitted or non-string MerTradeNo instead of coercing to 'undefined'", async () => {
+    expect((await reject({ orderId: undefined as unknown as string }))?.code).toBe("VALIDATION");
+    expect((await reject({ orderId: 12345 as unknown as string }))?.code).toBe("VALIDATION");
+  });
+
   it.each([0, -1, 10.5, Number.NaN])("rejects amount %s", async (amount) => {
     expect((await reject({ amount }))?.code).toBe("VALIDATION");
   });
@@ -178,5 +183,13 @@ describe("PAYUNi createPayment — validation (no network)", () => {
         (e: unknown) => e as PaymentError,
       );
     expect(badLenErr?.code).toBe("AUTH");
+
+    const badIvErr = await testProvider({ hashIv: "short-iv-12b" })
+      .createPayment(base)
+      .then(
+        () => undefined,
+        (e: unknown) => e as PaymentError,
+      );
+    expect(badIvErr?.code).toBe("AUTH");
   });
 });
