@@ -389,15 +389,46 @@ describe("PAYUNi trade/close actions — refundPayment, capturePayment, cancelCa
     },
   );
 
-  it("requires complete RemainAmt/CloseAmt pairs (never accepts missing amounts or status-only fallbacks)", async () => {
+  it("rejects before sending trade/close when pre-action query omits required RemainAmt/CloseAmt baseline", async () => {
+    for (const [method, beforeFields] of [
+      ["refundPayment", { RefundAmt: "0" }],
+      ["capturePayment", { CloseStatus: "9" }],
+      ["cancelCapture", { CloseStatus: "1" }],
+      ["cancelRefund", { RefundAmt: "50" }],
+      ["cancelRefund", { RefundStatus: "1" }],
+    ] as const) {
+      let closeCalled = false;
+      server.use(
+        http.post(QUERY_URL, () =>
+          HttpResponse.json(paySuccess(queryTradePayload({ TradeNo: "UNI1", ...beforeFields }))),
+        ),
+        http.post(CLOSE_URL, () => {
+          closeCalled = true;
+          return HttpResponse.json(
+            signedEnvelope(
+              "SUCCESS",
+              `Status=SUCCESS&Message=處理成功&MerID=${MERCHANT}&TradeNo=UNI1&CloseType=2`,
+            ),
+          );
+        }),
+      );
+
+      const err = await fail(
+        method === "refundPayment"
+          ? testProvider().refundPayment({ tradeNo: "UNI1", amount: 50 })
+          : testProvider()[method]({ tradeNo: "UNI1", amount: 50 }),
+      );
+      expect(err.code).toBe("PROVIDER");
+      expect(closeCalled).toBe(false);
+    }
+  });
+
+  it("rejects with UNKNOWN when post-action query omits required RemainAmt/CloseAmt or fails delta check", async () => {
     for (const [method, closeType, beforeFields, afterFields] of [
-      ["refundPayment", "2", { RefundAmt: "0" }, { RefundAmt: "50" }],
       ["refundPayment", "2", { RemainAmt: "100" }, { RefundStatus: "2" }],
-      ["capturePayment", "1", { CloseStatus: "9" }, { CloseStatus: "2", CloseAmt: "50" }],
-      ["capturePayment", "1", { CloseStatus: "9" }, { CloseStatus: "2" }],
+      ["capturePayment", "1", { CloseStatus: "9", CloseAmt: "0" }, { CloseStatus: "2" }],
       ["cancelCapture", "-1", { CloseStatus: "1", CloseAmt: "50" }, { CloseStatus: "3" }],
-      ["cancelRefund", "-2", { RefundAmt: "50" }, { RefundAmt: "0" }],
-      ["cancelRefund", "-2", { RefundStatus: "1" }, { RefundStatus: "3" }],
+      ["cancelRefund", "-2", { RemainAmt: "50" }, { RefundStatus: "3" }],
     ] as const) {
       let calls = 0;
       server.use(
@@ -760,13 +791,17 @@ describe("PAYUNi cancelAuthorization — trade/cancel", () => {
     expect(result.status).toBe("SUCCESS");
   });
 
-  it("rejects cancelAuthorization if pre-action state is unrecognized/already canceled/failed or reply carries CloseType (UNKNOWN)", async () => {
-    for (const preTradeStatus of ["", "2", "3", "4"]) {
-      let calls = 0;
+  it("rejects cancelAuthorization before sending trade/cancel on unrecognized or non-cancelable state, and rejects post-action mismatch/CloseType with UNKNOWN", async () => {
+    for (const [preTradeStatus, expectedCode] of [
+      ["", "PROVIDER"],
+      ["2", "CONFLICT"],
+      ["3", "CONFLICT"],
+      ["4", "CONFLICT"],
+    ] as const) {
+      let cancelCalled = false;
       server.use(
-        http.post(QUERY_URL, () => {
-          calls++;
-          return HttpResponse.json(
+        http.post(QUERY_URL, () =>
+          HttpResponse.json(
             paySuccess(
               JSON.stringify({
                 Status: "SUCCESS",
@@ -775,25 +810,38 @@ describe("PAYUNi cancelAuthorization — trade/cancel", () => {
                   {
                     MerID: MERCHANT,
                     TradeNo: "UNI1",
-                    TradeStatus: calls === 1 ? preTradeStatus : "3",
+                    TradeStatus: preTradeStatus,
                   },
                 ],
               }),
             ),
-          );
-        }),
-        http.post(CANCEL_URL, () =>
-          HttpResponse.json(
-            signedEnvelope("SUCCESS", `Status=SUCCESS&Message=ok&MerID=${MERCHANT}&TradeNo=UNI1`),
           ),
         ),
+        http.post(CANCEL_URL, () => {
+          cancelCalled = true;
+          return HttpResponse.json(
+            signedEnvelope("SUCCESS", `Status=SUCCESS&Message=ok&MerID=${MERCHANT}&TradeNo=UNI1`),
+          );
+        }),
       );
-      expect((await fail(testProvider().cancelAuthorization({ tradeNo: "UNI1" }))).code).toBe(
-        "UNKNOWN",
-      );
+      const err = await fail(testProvider().cancelAuthorization({ tradeNo: "UNI1" }));
+      expect(err.code).toBe(expectedCode);
+      expect(cancelCalled).toBe(false);
     }
 
+    // Pre-action status is cancelable ("1"), but post-action status does not transition to canceled ("3") -> UNKNOWN
     registerExistingTradeHandler({ TradeStatus: "1" });
+    server.use(
+      http.post(CANCEL_URL, () =>
+        HttpResponse.json(
+          signedEnvelope("SUCCESS", `Status=SUCCESS&Message=ok&MerID=${MERCHANT}&TradeNo=UNI1`),
+        ),
+      ),
+    );
+    expect((await fail(testProvider().cancelAuthorization({ tradeNo: "UNI1" }))).code).toBe(
+      "UNKNOWN",
+    );
+
     server.use(
       http.post(CANCEL_URL, () =>
         HttpResponse.json(

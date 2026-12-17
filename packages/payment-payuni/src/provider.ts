@@ -555,8 +555,9 @@ export function createPayuniProvider(config: ProviderRuntimeConfig): PayuniProvi
         });
       }
 
-      // Fetch pre-action state inside the trade lock; if the trade is not found
-      // (or orderId disagrees), reject before sending any mutating action.
+      // Fetch pre-action state inside the trade lock; if the trade is not found,
+      // orderId disagrees, or the reconciliation baseline is missing, reject
+      // before sending any mutating action.
       const beforeSnapshot = await provider.getPayment({ tradeNo });
       if (expectedOrderId && beforeSnapshot.merTradeNo !== expectedOrderId) {
         throw new PaymentError(
@@ -566,6 +567,7 @@ export function createPayuniProvider(config: ProviderRuntimeConfig): PayuniProvi
           { raw: beforeSnapshot.raw },
         );
       }
+      const beforeBaseline = requireReconciliationBaseline(beforeSnapshot, closeType, label);
 
       let response: Response;
       let text: string;
@@ -688,7 +690,7 @@ export function createPayuniProvider(config: ProviderRuntimeConfig): PayuniProvi
             { rawCode: status, raw: result, cause: err },
           );
         }
-        if (!reconcilesTradeAction(beforeSnapshot, afterSnapshot, closeType, amount)) {
+        if (!reconcilesTradeAction(beforeBaseline, afterSnapshot, closeType, amount)) {
           throw new PaymentError(
             "UNKNOWN",
             `PAYUNi ${label} 回應無法確認已套用於本次請求，請先查詢訂單狀態`,
@@ -841,43 +843,82 @@ const CANCELABLE_PRE_STATUSES: ReadonlySet<string> = new Set([
   "initialized",
 ]);
 
-function reconcilesTradeAction(
+const NON_CANCELABLE_PRE_STATUSES: ReadonlySet<string> = new Set(["failed", "canceled", "expired"]);
+
+function requireReconciliationBaseline(
   before: NormalizedPaymentData,
+  closeType: 1 | -1 | 2 | -2 | undefined,
+  label: string,
+): number | undefined {
+  if (closeType === undefined) {
+    if (!CANCELABLE_PRE_STATUSES.has(before.status)) {
+      throw new PaymentError(
+        NON_CANCELABLE_PRE_STATUSES.has(before.status) ? "CONFLICT" : "PROVIDER",
+        `PAYUNi ${label} 前置訂單狀態為 "${before.status}"，無法取消授權`,
+        "payuni",
+        { raw: before.raw },
+      );
+    }
+    return undefined;
+  }
+
+  const bRaw = asRecord(before.raw);
+  if (closeType === 2 || closeType === -2) {
+    const remain = asNumber(bRaw?.RemainAmt);
+    if (remain === undefined) {
+      throw new PaymentError(
+        "PROVIDER",
+        `PAYUNi ${label} 前置查詢缺少 RemainAmt，無法對帳，未送出變更請求`,
+        "payuni",
+        { raw: before.raw },
+      );
+    }
+    return remain;
+  }
+
+  const closeAmt = asNumber(bRaw?.CloseAmt);
+  if (closeAmt === undefined) {
+    throw new PaymentError(
+      "PROVIDER",
+      `PAYUNi ${label} 前置查詢缺少 CloseAmt，無法對帳，未送出變更請求`,
+      "payuni",
+      { raw: before.raw },
+    );
+  }
+  return closeAmt;
+}
+
+function reconcilesTradeAction(
+  beforeBaseline: number | undefined,
   after: NormalizedPaymentData,
   closeType?: 1 | -1 | 2 | -2,
   amount?: number,
 ): boolean {
-  const bRaw = asRecord(before.raw);
-  const aRaw = asRecord(after.raw);
-
   if (closeType === undefined) {
-    return CANCELABLE_PRE_STATUSES.has(before.status) && after.status === "canceled";
+    return after.status === "canceled";
   }
-  if (!amount) return false;
+  if (beforeBaseline === undefined || !amount) return false;
 
+  const aRaw = asRecord(after.raw);
   switch (closeType) {
     case 2: {
       // PAYUNi's RefundAmt only records the latest refund, not cumulative totals;
       // reconcile strictly from the RemainAmt pair.
-      const bRemain = asNumber(bRaw?.RemainAmt);
       const aRemain = asNumber(aRaw?.RemainAmt);
-      return bRemain !== undefined && aRemain !== undefined && bRemain - aRemain === amount;
+      return aRemain !== undefined && beforeBaseline - aRemain === amount;
     }
     case 1: {
-      const bCloseAmt = asNumber(bRaw?.CloseAmt);
       const aCloseAmt = asNumber(aRaw?.CloseAmt);
-      return bCloseAmt !== undefined && aCloseAmt !== undefined && aCloseAmt - bCloseAmt === amount;
+      return aCloseAmt !== undefined && aCloseAmt - beforeBaseline === amount;
     }
     case -1: {
-      const bCloseAmt = asNumber(bRaw?.CloseAmt);
       const aCloseAmt = asNumber(aRaw?.CloseAmt);
-      return bCloseAmt !== undefined && aCloseAmt !== undefined && bCloseAmt - aCloseAmt === amount;
+      return aCloseAmt !== undefined && beforeBaseline - aCloseAmt === amount;
     }
     case -2: {
       // Cancel-refund increases RemainAmt; RefundAmt stays at the canceled record amount.
-      const bRemain = asNumber(bRaw?.RemainAmt);
       const aRemain = asNumber(aRaw?.RemainAmt);
-      return bRemain !== undefined && aRemain !== undefined && aRemain - bRemain === amount;
+      return aRemain !== undefined && aRemain - beforeBaseline === amount;
     }
   }
 }
