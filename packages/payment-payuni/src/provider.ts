@@ -52,8 +52,15 @@ export function createPayuniProvider(config: ProviderRuntimeConfig): PaymentProv
       if (!sentMerTradeNo && !sentTradeNo) {
         throw new PaymentError("VALIDATION", "PAYUNi 查詢需要提供 MerTradeNo 或 TradeNo", "payuni");
       }
+      if (sentMerTradeNo && sentTradeNo) {
+        throw new PaymentError(
+          "VALIDATION",
+          "PAYUNi 查詢請擇一提供 MerTradeNo 或 TradeNo，不可同時送入",
+          "payuni",
+        );
+      }
 
-      const sentTimestamp = String(Math.floor(Date.now() / 1000));
+      const sentTimestamp = nextQueryTimestamp(merchantId, sentMerTradeNo, sentTradeNo);
       const queryContext: PayuniQueryContext = {
         merchantId,
         merTradeNo: sentMerTradeNo,
@@ -242,6 +249,32 @@ function hasAuthenticatedOrderData(
   return Boolean(asString(first?.TradeStatus));
 }
 
+const MAX_TRACKED_QUERY_TIMESTAMPS = 1024;
+const lastQueryTimestampSec = new Map<string, number>();
+
+/**
+ * Guarantee strictly increasing per-order integer-second timestamps across
+ * provider instances so two queries within the same wall-clock second cannot
+ * accept a replayed `QUERY03001` envelope.
+ */
+function nextQueryTimestamp(
+  merchantId: string,
+  merTradeNo: string | undefined,
+  tradeNo: string | undefined,
+): string {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const key = `${merchantId}\0${merTradeNo ?? ""}\0${tradeNo ?? ""}`;
+  const prev = lastQueryTimestampSec.get(key);
+  const next = prev !== undefined && prev >= nowSec ? prev + 1 : nowSec;
+  lastQueryTimestampSec.delete(key);
+  lastQueryTimestampSec.set(key, next);
+  if (lastQueryTimestampSec.size > MAX_TRACKED_QUERY_TIMESTAMPS) {
+    const oldest = lastQueryTimestampSec.keys().next().value;
+    if (oldest !== undefined) lastQueryTimestampSec.delete(oldest);
+  }
+  return String(next);
+}
+
 function matchesNotFoundRequest(
   parsed: Record<string, unknown>,
   queryContext: PayuniQueryContext,
@@ -249,12 +282,16 @@ function matchesNotFoundRequest(
   if (asString(parsed.MerID) !== queryContext.merchantId) return false;
   const parsedMerTradeNo = asString(parsed.MerTradeNo);
   const parsedTradeNo = asString(parsed.TradeNo);
-  if (parsedMerTradeNo !== undefined && parsedMerTradeNo !== queryContext.merTradeNo) return false;
-  if (parsedTradeNo !== undefined && parsedTradeNo !== queryContext.tradeNo) return false;
-  const matchedId =
-    (Boolean(queryContext.merTradeNo) && parsedMerTradeNo === queryContext.merTradeNo) ||
-    (Boolean(queryContext.tradeNo) && parsedTradeNo === queryContext.tradeNo);
-  if (!matchedId) return false;
+  if (queryContext.merTradeNo) {
+    if (parsedMerTradeNo !== queryContext.merTradeNo) return false;
+  } else if (parsedMerTradeNo !== undefined) {
+    return false;
+  }
+  if (queryContext.tradeNo) {
+    if (parsedTradeNo !== queryContext.tradeNo) return false;
+  } else if (parsedTradeNo !== undefined) {
+    return false;
+  }
   return asString(parsed.Timestamp) === queryContext.timestamp;
 }
 
