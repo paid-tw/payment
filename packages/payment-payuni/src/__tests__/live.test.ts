@@ -177,7 +177,7 @@ describe.skipIf(!live)("PAYUNi live trade-query (sandbox)", () => {
   );
 
   it(
-    "trade/close (refund, capture, cancelCapture, cancelRefund) on nonexistent TradeNo -> CLOSE03001 (NOT_FOUND)",
+    "trade/close (refund, capture, cancelCapture, cancelRefund) on nonexistent TradeNo -> QUERY03001 (NOT_FOUND before mutating)",
     LIVE_OPTS,
     async () => {
       const target = { tradeNo: "1700000000000000001", amount: 100 };
@@ -190,13 +190,13 @@ describe.skipIf(!live)("PAYUNi live trade-query (sandbox)", () => {
       for (const err of results) {
         expect(isPaymentError(err)).toBe(true);
         expect((err as PaymentError).code).toBe("NOT_FOUND");
-        expect((err as PaymentError).rawCode).toBe("CLOSE03001");
+        expect((err as PaymentError).rawCode).toBe("QUERY03001");
       }
     },
   );
 
   it(
-    "trade/cancel (cancelAuthorization) on nonexistent TradeNo -> CANCEL03001 (NOT_FOUND)",
+    "trade/cancel (cancelAuthorization) on nonexistent TradeNo -> QUERY03001 (NOT_FOUND before mutating)",
     LIVE_OPTS,
     async () => {
       const err = await provider
@@ -204,7 +204,7 @@ describe.skipIf(!live)("PAYUNi live trade-query (sandbox)", () => {
         .catch((e) => e);
       expect(isPaymentError(err)).toBe(true);
       expect((err as PaymentError).code).toBe("NOT_FOUND");
-      expect((err as PaymentError).rawCode).toBe("CANCEL03001");
+      expect((err as PaymentError).rawCode).toBe("QUERY03001");
     },
   );
 });
