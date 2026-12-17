@@ -1,4 +1,3 @@
-import crypto from "node:crypto";
 import {
   assertSupports,
   type Capability,
@@ -9,6 +8,13 @@ import {
   type PaymentProvider,
   type ProviderRuntimeConfig,
 } from "@paid-tw/payment";
+import {
+  buildQuery,
+  payuniDecrypt,
+  payuniEncrypt,
+  payuniHashInfo,
+  verifyPayuniHashInfo,
+} from "./crypto.js";
 
 const PAYUNI_ORIGINS = {
   sandbox: "https://sandbox-api.payuni.com.tw",
@@ -67,15 +73,15 @@ export function createPayuniProvider(config: ProviderRuntimeConfig): PaymentProv
         tradeNo: sentTradeNo,
         timestamp: sentTimestamp,
       };
-      const params = new URLSearchParams({
+      const plain = buildQuery({
         MerID: merchantId,
         Timestamp: sentTimestamp,
+        MerTradeNo: sentMerTradeNo,
+        TradeNo: sentTradeNo,
       });
-      if (sentMerTradeNo) params.set("MerTradeNo", sentMerTradeNo);
-      if (sentTradeNo) params.set("TradeNo", sentTradeNo);
 
-      const encryptInfo = encrypt(params.toString(), hashKey, hashIv);
-      const hashInfo = generateHashInfo(encryptInfo, hashKey, hashIv);
+      const encryptInfo = payuniEncrypt(plain, hashKey, hashIv);
+      const hashInfo = payuniHashInfo(encryptInfo, hashKey, hashIv);
 
       let response: Response;
       try {
@@ -147,24 +153,28 @@ export function createPayuniProvider(config: ProviderRuntimeConfig): PaymentProv
         throw new PaymentError("PROVIDER", "PAYUNi 回應缺少可解析資料", "payuni", { raw: result });
       }
 
-      if (!verifyHashInfo(result.EncryptInfo, result.HashInfo, hashKey, hashIv)) {
+      if (!verifyPayuniHashInfo(result.EncryptInfo, result.HashInfo, hashKey, hashIv)) {
         throw new PaymentError("AUTH", "PAYUNi 回應 HashInfo 驗證失敗", "payuni", {
           rawCode: result.Status,
           raw: result,
         });
       }
 
-      const decrypted = tryDecrypt(result.EncryptInfo, hashKey, hashIv);
-      if (decrypted.error !== undefined) {
-        throw new PaymentError("PROVIDER", `PAYUNi 回應解密失敗: ${decrypted.error}`, "payuni", {
+      let decrypted: string;
+      try {
+        decrypted = payuniDecrypt(result.EncryptInfo, hashKey, hashIv);
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : "decrypt_failed";
+        throw new PaymentError("PROVIDER", `PAYUNi 回應解密失敗: ${reason}`, "payuni", {
           raw: result,
+          cause: err,
         });
       }
       if (process.env.PAID_DEBUG === "1") {
-        console.error("[payuni] decrypted:", decrypted.value);
+        console.error("[payuni] decrypted:", decrypted);
       }
 
-      const parsed = parseDecryptedPayload(decrypted.value);
+      const parsed = parseDecryptedPayload(decrypted);
       if (Object.keys(parsed).length === 0) {
         throw new PaymentError("PROVIDER", "PAYUNi 回應缺少可解析資料", "payuni", { raw: result });
       }
@@ -333,62 +343,6 @@ function mapQueryStatusToCode(status: string): PaymentErrorCode {
       return status.startsWith("QUERY01") || status.startsWith("QUERY02")
         ? "VALIDATION"
         : "PROVIDER";
-  }
-}
-
-function encrypt(data: string, hashKey: string, hashIv: string): string {
-  const key = Buffer.from(hashKey, "utf8");
-  const iv = Buffer.from(hashIv, "utf8");
-  const cipher = crypto.createCipheriv("aes-256-gcm", key, iv);
-  const encrypted = Buffer.concat([cipher.update(data, "utf8"), cipher.final()]);
-  const tag = cipher.getAuthTag();
-  const combined = `${encrypted.toString("base64")}:::${tag.toString("base64")}`;
-  return Buffer.from(combined, "utf8").toString("hex");
-}
-
-function generateHashInfo(encryptInfo: string, hashKey: string, hashIv: string): string {
-  return crypto
-    .createHash("sha256")
-    .update(`${hashKey}${encryptInfo}${hashIv}`)
-    .digest("hex")
-    .toUpperCase();
-}
-
-/** Constant-time check of a response's HashInfo against its EncryptInfo. */
-function verifyHashInfo(
-  encryptInfo: string,
-  hashInfo: unknown,
-  hashKey: string,
-  hashIv: string,
-): boolean {
-  if (typeof hashInfo !== "string" || !hashInfo) return false;
-  const expected = Buffer.from(generateHashInfo(encryptInfo, hashKey, hashIv), "utf8");
-  const actual = Buffer.from(hashInfo.toUpperCase(), "utf8");
-  return expected.length === actual.length && crypto.timingSafeEqual(expected, actual);
-}
-
-function tryDecrypt(
-  encryptedHex: string,
-  hashKey: string,
-  hashIv: string,
-): { value: string; error?: undefined } | { value?: undefined; error: string } {
-  try {
-    const raw = Buffer.from(encryptedHex, "hex").toString("utf8");
-    const [encryptedBase64, tagBase64] = raw.split(":::");
-    if (!encryptedBase64 || !tagBase64) {
-      return { error: "invalid_encrypted_format" };
-    }
-    const key = Buffer.from(hashKey, "utf8");
-    const iv = Buffer.from(hashIv, "utf8");
-    const decipher = crypto.createDecipheriv("aes-256-gcm", key, iv);
-    decipher.setAuthTag(Buffer.from(tagBase64, "base64"));
-    const decrypted = Buffer.concat([
-      decipher.update(Buffer.from(encryptedBase64, "base64")),
-      decipher.final(),
-    ]).toString("utf8");
-    return { value: decrypted };
-  } catch (error) {
-    return { error: error instanceof Error ? error.message : "decrypt_failed" };
   }
 }
 
