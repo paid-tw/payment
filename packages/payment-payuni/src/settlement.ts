@@ -84,10 +84,11 @@ export async function queryPayuniGrants(
   input: PayuniGrantQueryInput,
 ): Promise<PayuniGrantQueryResult> {
   const queryDate = requireValidDate(input.queryDate);
-  if (input.page !== undefined && (!Number.isInteger(input.page) || input.page < 1)) {
+  const page = input.page ?? 1;
+  if (!Number.isInteger(page) || page < 1) {
     throw new PaymentError(
       "VALIDATION",
-      `PAYUNi grant_query page 需為正整數（收到 ${String(input.page)}）`,
+      `PAYUNi grant_query page 需為正整數（收到 ${String(page)}）`,
       "payuni",
     );
   }
@@ -97,7 +98,7 @@ export async function queryPayuniGrants(
     label: "grant_query",
     isGrant: true,
     queryDate,
-    page: input.page,
+    page,
   });
 
   if (str(parsed.Status) === "QUERY03002") {
@@ -110,7 +111,15 @@ export async function queryPayuniGrants(
       raw: parsed,
     });
   }
-  const pageInfo = extractVerifiedPageInfo(parsed, input.page ?? 1);
+  if (!matchesSettlementDates(parsed, rows, queryDate, "TradeDate")) {
+    throw new PaymentError(
+      "PROVIDER",
+      "PAYUNi grant_query 回應的日期與查詢日期不符或缺少日期核對資訊，無法確認",
+      "payuni",
+      { raw: parsed },
+    );
+  }
+  const pageInfo = extractVerifiedPageInfo(parsed, page);
 
   return {
     queryDate,
@@ -142,6 +151,14 @@ export async function queryPayuniWithdrawals(
     throw new PaymentError(
       "PROVIDER",
       "PAYUNi withdraw_query 回應商店代號不符，無法確認",
+      "payuni",
+      { raw: parsed },
+    );
+  }
+  if (!matchesSettlementDates(parsed, rows, queryDate, "WithdrawDate")) {
+    throw new PaymentError(
+      "PROVIDER",
+      "PAYUNi withdraw_query 回應的日期與查詢日期不符或缺少日期核對資訊，無法確認",
       "payuni",
       { raw: parsed },
     );
@@ -245,12 +262,18 @@ async function executeSettlementQuery(
         },
       );
     }
-    if (outerStatus && outerStatus !== "SUCCESS") {
-      throw settlementError(outerStatus, outerMessage, req.label, result);
-    }
-    throw new PaymentError("PROVIDER", `PAYUNi ${req.label} 回應缺少可解析資料`, "payuni", {
-      raw: result,
-    });
+    throw new PaymentError(
+      "PROVIDER",
+      outerStatus && outerStatus !== "SUCCESS"
+        ? `PAYUNi ${req.label} 回應未加密錯誤 ${outerStatus}: ${outerMessage ?? "未知錯誤"}`
+        : `PAYUNi ${req.label} 回應缺少可解析資料`,
+      "payuni",
+      {
+        rawCode: outerStatus,
+        rawMessage: outerMessage,
+        raw: result,
+      },
+    );
   }
 
   const rawHashInfo = typeof result.HashInfo === "string" ? result.HashInfo : undefined;
@@ -390,9 +413,8 @@ function matchesSuccessIdentifiers(
   if (!isGrant) {
     return parsed.Page === undefined && parsed.PageInfo === undefined;
   }
-  const expectedPage = page ?? 1;
   const respPage = str(parsed.Page);
-  if (respPage !== undefined && respPage !== String(expectedPage)) return false;
+  if (respPage !== undefined && respPage !== String(page)) return false;
   return true;
 }
 
@@ -412,6 +434,31 @@ function matchesResultMerchant(
     }
   }
   return sawMerId;
+}
+
+function extractIsoDate(input: string): string | undefined {
+  const m = input.trim().match(/^(\d{4})[-/](\d{2})[-/](\d{2})(?:$|[ T])/);
+  if (!m) return undefined;
+  return `${m[1]}-${m[2]}-${m[3]}`;
+}
+
+function matchesSettlementDates(
+  parsed: Record<string, unknown>,
+  rows: Record<string, unknown>[],
+  queryDate: string,
+  rowDateField: "TradeDate" | "WithdrawDate",
+): boolean {
+  const echoedDate = str(parsed.QueryDate) === queryDate;
+  let allRowsMatchedDate = rows.length > 0;
+  for (const row of rows) {
+    const rawDate = str(row[rowDateField]);
+    if (rawDate !== undefined) {
+      if (extractIsoDate(rawDate) !== queryDate) return false;
+    } else {
+      allRowsMatchedDate = false;
+    }
+  }
+  return echoedDate || allRowsMatchedDate;
 }
 
 function parseSettlementPayload(input: string): Record<string, unknown> {
