@@ -1,5 +1,17 @@
 // @paid-tw/payment-payuni — PAYUNi 統一金流 adapter.
-export { createPayuniProvider } from "./provider.js";
+export {
+  createPayuniProvider,
+  PAYUNI_ORIGINS,
+  PAYUNI_PATHS,
+  PAYUNI_TRADE_LIMIT,
+  PAYUNI_UPP_VERSION,
+} from "./provider.js";
+export type {
+  PayuniCheckoutForm,
+  PayuniCreatePaymentInput,
+  PayuniProvider,
+  PayuniUppFields,
+} from "./provider.js";
 export {
   buildQuery,
   payuniDecrypt,

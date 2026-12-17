@@ -1,6 +1,7 @@
 import {
   assertSupports,
   type Capability,
+  type CreatePaymentRequest,
   PaymentError,
   type PaymentErrorCode,
   type GetPaymentRequest,
@@ -12,24 +13,86 @@ import {
   buildQuery,
   payuniDecrypt,
   payuniEncrypt,
+  payuniEnvelope,
   payuniHashInfo,
   verifyPayuniHashInfo,
 } from "./crypto.js";
 
-const PAYUNI_ORIGINS = {
+export const PAYUNI_ORIGINS = {
   sandbox: "https://sandbox-api.payuni.com.tw",
   production: "https://api.payuni.com.tw",
 } as const;
 
-const CAPABILITIES: ReadonlySet<Capability> = new Set<Capability>(["GET_PAYMENT"]);
+export const PAYUNI_PATHS = {
+  upp: "/api/upp",
+  query: "/api/trade/query",
+} as const;
+
+/** 整合式支付頁 (UPP) Version. */
+export const PAYUNI_UPP_VERSION = "2.0";
+
+/** `TradeLExpireSec` bounds for the UPP page, in seconds. */
+export const PAYUNI_TRADE_LIMIT = { min: 60, max: 600 } as const;
+
+const CAPABILITIES: ReadonlySet<Capability> = new Set<Capability>([
+  "CREATE_PAYMENT",
+  "GET_PAYMENT",
+]);
+
+/**
+ * PAYUNi's UPP checkout is a **browser form post**: auto-submit `action` +
+ * `params` so the buyer reaches the hosted page, then wait for the NotifyURL
+ * notify or query the order. Building the form sends nothing to PAYUNi.
+ */
+export interface PayuniCheckoutForm {
+  mode: "redirect";
+  action: string;
+  method: "POST";
+  params: {
+    MerID: string;
+    Version: string;
+    EncryptInfo: string;
+    HashInfo: string;
+  };
+}
+
+/**
+ * The UPP optional fields worth typing. Anything else goes through
+ * {@link PayuniUppFields.params} verbatim.
+ */
+export interface PayuniUppFields {
+  /** Payer email (`UsrMail`), prefilled on the UPP page. */
+  email?: string;
+  /** `true` locks the email on the UPP page (`UsrMailFix=1`). */
+  emailLocked?: boolean;
+  /** Payment window in seconds (`TradeLExpireSec`), 60–600. */
+  tradeLimit?: number;
+  /** UPP page language (`Lang`), e.g. `zh-tw`. */
+  lang?: string;
+  /**
+   * Escape hatch for any other UPP field, merged verbatim before encryption.
+   * Names the adapter derives, signs or types above are rejected rather than
+   * silently overridden.
+   */
+  params?: Record<string, string | number | undefined>;
+}
+
+export type PayuniCreatePaymentInput = CreatePaymentRequest & PayuniUppFields;
+
+/** PAYUNi narrows the shared contract to its concrete shapes (still assignable). */
+export interface PayuniProvider extends PaymentProvider {
+  /** Build the signed UPP form (`/api/upp`). Does not contact PAYUNi. */
+  createPayment(input: PayuniCreatePaymentInput): Promise<PayuniCheckoutForm>;
+  getPayment(input: GetPaymentRequest): Promise<NormalizedPaymentData>;
+}
 
 /**
  * PAYUNi (統一金流) adapter. Credentials + host live on the instance; `baseUrl`
  * (or the sandbox flag) selects the gateway origin so tests can point it at an
- * MSW mock. Only trade-query is implemented today — create/refund are declared
- * unsupported and reject with a normalized {@link PaymentError}.
+ * MSW mock. Implements the UPP checkout form and trade-query; refund is
+ * declared unsupported and rejects with a normalized {@link PaymentError}.
  */
-export function createPayuniProvider(config: ProviderRuntimeConfig): PaymentProvider {
+export function createPayuniProvider(config: ProviderRuntimeConfig): PayuniProvider {
   const origin = (
     config.baseUrl ?? (config.sandbox ? PAYUNI_ORIGINS.sandbox : PAYUNI_ORIGINS.production)
   ).replace(/\/+$/, "");
@@ -38,9 +101,65 @@ export function createPayuniProvider(config: ProviderRuntimeConfig): PaymentProv
     name: "payuni",
     capabilities: CAPABILITIES,
 
-    async createPayment() {
+    async createPayment(input: PayuniCreatePaymentInput): Promise<PayuniCheckoutForm> {
       assertSupports("payuni", CAPABILITIES, "CREATE_PAYMENT");
-      throw new PaymentError("UNSUPPORTED", "PAYUNi createPayment 尚未實作", "payuni");
+      const { merchantId, hashKey, hashIv } = requireCredentials(config);
+
+      if (input.currency && input.currency !== "TWD") {
+        throw new PaymentError("VALIDATION", "PAYUNi UPP 僅支援 TWD", "payuni");
+      }
+      if (input.method !== "card") {
+        throw new PaymentError(
+          "UNSUPPORTED",
+          `PAYUNi createPayment 目前只對應 method="card"（Credit=1），收到 "${input.method}"`,
+          "payuni",
+        );
+      }
+      if (!MER_TRADE_NO.test(input.orderId)) {
+        throw new PaymentError(
+          "VALIDATION",
+          `PAYUNi MerTradeNo 需為 1-25 碼英數字、底線或連字號（收到 "${input.orderId}"）`,
+          "payuni",
+        );
+      }
+      if (!Number.isInteger(input.amount) || input.amount <= 0) {
+        throw new PaymentError("VALIDATION", "PAYUNi TradeAmt 需為正整數（TWD）", "payuni");
+      }
+      if (
+        input.tradeLimit !== undefined &&
+        (!Number.isInteger(input.tradeLimit) ||
+          input.tradeLimit < PAYUNI_TRADE_LIMIT.min ||
+          input.tradeLimit > PAYUNI_TRADE_LIMIT.max)
+      ) {
+        throw new PaymentError(
+          "VALIDATION",
+          `PAYUNi TradeLExpireSec 需為 ${PAYUNI_TRADE_LIMIT.min}–${PAYUNI_TRADE_LIMIT.max} 秒的整數（收到 ${String(input.tradeLimit)}）`,
+          "payuni",
+        );
+      }
+
+      const fields: Record<string, string | number | undefined> = {
+        MerID: merchantId,
+        MerTradeNo: input.orderId,
+        TradeAmt: input.amount,
+        Timestamp: epochSeconds(),
+        ProdDesc: input.itemDesc ?? input.orderId,
+        UsrMail: input.email,
+        UsrMailFix: input.emailLocked ? 1 : undefined,
+        NotifyURL: input.notifyUrl,
+        ReturnURL: input.returnUrl,
+        TradeLExpireSec: input.tradeLimit,
+        Lang: input.lang,
+        Credit: 1,
+      };
+      Object.assign(fields, sanitizeExtraParams(input.params));
+
+      return {
+        mode: "redirect",
+        action: `${origin}${PAYUNI_PATHS.upp}`,
+        method: "POST",
+        params: payuniEnvelope(merchantId, PAYUNI_UPP_VERSION, fields, hashKey, hashIv),
+      };
     },
 
     async refundPayment() {
@@ -85,7 +204,7 @@ export function createPayuniProvider(config: ProviderRuntimeConfig): PaymentProv
 
       let response: Response;
       try {
-        response = await fetch(`${origin}/api/trade/query`, {
+        response = await fetch(`${origin}${PAYUNI_PATHS.query}`, {
           method: "POST",
           headers: {
             "Content-Type": "application/x-www-form-urlencoded",
@@ -313,6 +432,71 @@ function requireCredentials(config: ProviderRuntimeConfig) {
     throw new PaymentError("AUTH", "缺少 PAYUNi 憑證（MerchantID / HashKey / HashIV）", "payuni");
   }
   return { merchantId, hashKey, hashIv };
+}
+
+/** PAYUNi MerTradeNo: up to 25 characters of [A-Za-z0-9_-]. */
+const MER_TRADE_NO = /^[A-Za-z0-9_-]{1,25}$/;
+
+function epochSeconds(): string {
+  return String(Math.floor(Date.now() / 1000));
+}
+
+/** UPP fields this adapter derives or signs, mapped to how a caller sets them. */
+const RESERVED_UPP_PARAMS: ReadonlyMap<string, string | null> = new Map([
+  ["MerID", "provider config (merchantId)"],
+  ["Version", null],
+  ["Timestamp", null],
+  ["MerTradeNo", "orderId"],
+  ["TradeAmt", "amount"],
+  ["ProdDesc", "itemDesc"],
+  ["NotifyURL", "notifyUrl"],
+  ["ReturnURL", "returnUrl"],
+  ["Credit", 'method: "card"'],
+  ["UsrMail", "email"],
+  ["UsrMailFix", "emailLocked"],
+  ["TradeLExpireSec", "tradeLimit"],
+  ["Lang", "lang"],
+]);
+
+const UPP_PARAM_NAME = /^[A-Za-z][A-Za-z0-9_]*$/;
+
+/** Stringify passthrough values, drop `undefined`, refuse names we own. */
+function sanitizeExtraParams(
+  extra: Record<string, string | number | undefined> | undefined,
+): Record<string, string | number> {
+  const out: Record<string, string | number> = Object.create(null) as Record<
+    string,
+    string | number
+  >;
+  if (!extra) return out;
+  for (const [name, value] of Object.entries(extra)) {
+    if (value === undefined) continue;
+    if (!UPP_PARAM_NAME.test(name) || name === "constructor" || name === "prototype") {
+      throw new PaymentError(
+        "VALIDATION",
+        `PAYUNi params 的欄位名稱需為英數字與底線且以字母開頭（收到 "${name}"）`,
+        "payuni",
+      );
+    }
+    if (RESERVED_UPP_PARAMS.has(name)) {
+      const alternative = RESERVED_UPP_PARAMS.get(name) ?? null;
+      throw new PaymentError(
+        "VALIDATION",
+        `PAYUNi params.${name} 由 adapter 產生或已有具名參數，不可覆寫` +
+          (alternative ? `（請改用 ${alternative}）` : ""),
+        "payuni",
+      );
+    }
+    if (typeof value === "number" && !Number.isFinite(value)) {
+      throw new PaymentError(
+        "VALIDATION",
+        `PAYUNi params.${name} 不是有效數值（收到 ${String(value)}）`,
+        "payuni",
+      );
+    }
+    out[name] = value;
+  }
+  return out;
 }
 
 function queryStatusError(status: string, message: string | undefined, raw: unknown) {
