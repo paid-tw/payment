@@ -128,6 +128,90 @@ describe("PAYUNi trade/close actions — refundPayment, capturePayment, cancelCa
     });
   });
 
+  it("refundPayment accepts tradeNo alone without orderId", async () => {
+    let queryCalls = 0;
+    server.use(
+      http.post(QUERY_URL, () => {
+        queryCalls++;
+        return HttpResponse.json(
+          paySuccess(
+            queryTradePayload(
+              queryCalls === 1
+                ? { RemainAmt: "100", RefundAmt: "0" }
+                : { RemainAmt: "0", RefundAmt: "100" },
+            ),
+          ),
+        );
+      }),
+      http.post(CLOSE_URL, () => HttpResponse.json(signedEnvelope("SUCCESS", CLOSE_OK))),
+    );
+
+    const res = await testProvider().refundPayment({
+      tradeNo: "UNI20260630000001",
+      amount: 100,
+    });
+    expect(queryCalls).toBe(2);
+    expect(res.status).toBe("SUCCESS");
+  });
+
+  it("refundPayment cross-checks orderId against tradeNo when both are supplied and snapshots amount before await", async () => {
+    let queryCalls = 0;
+    let sentAmt: string | undefined;
+    const req = { orderId: "ORDER-123", tradeNo: "UNI20260630000001", amount: 50 };
+
+    server.use(
+      http.post(QUERY_URL, () => {
+        queryCalls++;
+        if (queryCalls === 1) {
+          req.amount = 999; // mutate in flight during lookup
+          return HttpResponse.json(
+            paySuccess(queryTradePayload({ RemainAmt: "100", RefundAmt: "0" })),
+          );
+        }
+        return HttpResponse.json(
+          paySuccess(queryTradePayload({ RemainAmt: "50", RefundAmt: "50" })),
+        );
+      }),
+      http.post(CLOSE_URL, async ({ request }) => {
+        sentAmt = parseRequest(await request.text()).params.TradeAmt;
+        return HttpResponse.json(signedEnvelope("SUCCESS", CLOSE_OK));
+      }),
+    );
+
+    const ok = await testProvider().refundPayment(req);
+    expect(ok.status).toBe("SUCCESS");
+    expect(sentAmt).toBe("50");
+
+    // Wrong orderId paired with existing tradeNo -> VALIDATION before sending trade/close
+    let closeCalled = false;
+    server.use(
+      http.post(QUERY_URL, () =>
+        HttpResponse.json(paySuccess(queryTradePayload({ RemainAmt: "100", RefundAmt: "0" }))),
+      ),
+      http.post(CLOSE_URL, () => {
+        closeCalled = true;
+        return HttpResponse.json(signedEnvelope("SUCCESS", CLOSE_OK));
+      }),
+    );
+    const mismatchErr = await fail(
+      testProvider().refundPayment({
+        orderId: "ORDER-WRONG",
+        tradeNo: "UNI20260630000001",
+        amount: 50,
+      }),
+    );
+    expect(mismatchErr.code).toBe("VALIDATION");
+    expect(closeCalled).toBe(false);
+
+    // Nonexistent tradeNo when both orderId + tradeNo supplied -> NOT_FOUND without calling trade/close
+    registerNonexistentQueryHandler();
+    const notFoundErr = await fail(
+      testProvider().refundPayment({ orderId: "ORDER-123", tradeNo: "UNI-MISSING", amount: 50 }),
+    );
+    expect(notFoundErr.code).toBe("NOT_FOUND");
+    expect(closeCalled).toBe(false);
+  });
+
   it("refundPayment rejects with PROVIDER when orderId query omits TradeNo", async () => {
     server.use(
       http.post(QUERY_URL, () =>
@@ -206,18 +290,10 @@ describe("PAYUNi trade/close actions — refundPayment, capturePayment, cancelCa
     },
   );
 
-  it("supports status-based fallback reconciliation when CloseAmt/RefundAmt/RemainAmt are absent", async () => {
+  it("reconciles via RefundAmt pair when RemainAmt is absent on refund and cancelRefund", async () => {
     for (const [method, closeType, beforeFields, afterFields] of [
-      ["refundPayment", "2", { RefundStatus: "9" }, { RefundStatus: "2", RefundAmt: "50" }],
-      ["capturePayment", "1", { CloseStatus: "9" }, { CloseStatus: "2" }],
-      ["cancelCapture", "-1", { CloseStatus: "1" }, { CloseStatus: "3" }],
-      [
-        "cancelRefund",
-        "-2",
-        { RefundStatus: "1", RefundAmt: "50" },
-        { RefundStatus: "3", RefundAmt: "0" },
-      ],
-      ["cancelRefund", "-2", { RefundStatus: "1" }, { RefundStatus: "3" }],
+      ["refundPayment", "2", { RefundAmt: "0" }, { RefundAmt: "50" }],
+      ["cancelRefund", "-2", { RefundAmt: "50" }, { RefundAmt: "0" }],
     ] as const) {
       let calls = 0;
       server.use(
@@ -241,19 +317,57 @@ describe("PAYUNi trade/close actions — refundPayment, capturePayment, cancelCa
 
       const res =
         method === "refundPayment"
-          ? await testProvider().refundPayment({ orderId: "o", tradeNo: "UNI1", amount: 50 })
+          ? await testProvider().refundPayment({ tradeNo: "UNI1", amount: 50 })
           : await testProvider()[method]({ tradeNo: "UNI1", amount: 50 });
       expect(res.status).toBe("SUCCESS");
     }
   });
 
-  it("accepts a directly request-bound SUCCESS reply (matching Timestamp + TradeAmt) without extra post-query", async () => {
+  it("requires complete before/after amount pairs (never defaults missing amounts or accepts status-only changes)", async () => {
+    for (const [method, closeType, beforeFields, afterFields] of [
+      ["refundPayment", "2", { RefundStatus: "9" }, { RefundStatus: "2", RefundAmt: "50" }],
+      ["capturePayment", "1", { CloseStatus: "9" }, { CloseStatus: "2", CloseAmt: "50" }],
+      ["capturePayment", "1", { CloseStatus: "9" }, { CloseStatus: "2" }],
+      ["cancelCapture", "-1", { CloseStatus: "1", CloseAmt: "50" }, { CloseStatus: "3" }],
+      ["cancelRefund", "-2", { RefundStatus: "1", RefundAmt: "50" }, { RefundStatus: "3" }],
+      ["cancelRefund", "-2", { RefundStatus: "1" }, { RefundStatus: "3" }],
+    ] as const) {
+      let calls = 0;
+      server.use(
+        http.post(QUERY_URL, () => {
+          calls++;
+          return HttpResponse.json(
+            paySuccess(
+              queryTradePayload({ TradeNo: "UNI1", ...(calls === 1 ? beforeFields : afterFields) }),
+            ),
+          );
+        }),
+        http.post(CLOSE_URL, () =>
+          HttpResponse.json(
+            signedEnvelope(
+              "SUCCESS",
+              `Status=SUCCESS&Message=處理成功&MerID=${MERCHANT}&TradeNo=UNI1&CloseType=${closeType}`,
+            ),
+          ),
+        ),
+      );
+
+      const err = await fail(
+        method === "refundPayment"
+          ? testProvider().refundPayment({ tradeNo: "UNI1", amount: 50 })
+          : testProvider()[method]({ tradeNo: "UNI1", amount: 50 }),
+      );
+      expect(err.code).toBe("UNKNOWN");
+    }
+  });
+
+  it("always reconciles via post-query even when close response echoes Timestamp and TradeAmt", async () => {
     let queryCalls = 0;
     server.use(
       http.post(QUERY_URL, () => {
         queryCalls++;
         return HttpResponse.json(
-          paySuccess(queryTradePayload({ TradeNo: "UNI1", CloseStatus: "2", RemainAmt: "100" })),
+          paySuccess(queryTradePayload({ TradeNo: "UNI1", RemainAmt: "100", RefundAmt: "0" })),
         );
       }),
       http.post(CLOSE_URL, async ({ request }) => {
@@ -267,36 +381,9 @@ describe("PAYUNi trade/close actions — refundPayment, capturePayment, cancelCa
       }),
     );
 
-    const result = await testProvider().refundPayment({
-      orderId: "o",
-      tradeNo: "UNI1",
-      amount: 100,
-    });
-    expect(result.status).toBe("SUCCESS");
-    expect(queryCalls).toBe(1);
-  });
-
-  it("rejects replayed SUCCESS when post-action reconciliation does not reflect the requested delta (UNKNOWN)", async () => {
-    server.use(
-      http.post(QUERY_URL, () =>
-        HttpResponse.json(
-          paySuccess(queryTradePayload({ TradeNo: "UNI1", RemainAmt: "70", RefundAmt: "30" })),
-        ),
-      ),
-      http.post(CLOSE_URL, () =>
-        HttpResponse.json(
-          signedEnvelope(
-            "SUCCESS",
-            `Status=SUCCESS&Message=處理成功&MerID=${MERCHANT}&TradeNo=UNI1&CloseType=2`,
-          ),
-        ),
-      ),
-    );
-
-    const err = await fail(
-      testProvider().refundPayment({ orderId: "o", tradeNo: "UNI1", amount: 30 }),
-    );
+    const err = await fail(testProvider().refundPayment({ tradeNo: "UNI1", amount: 100 }));
     expect(err.code).toBe("UNKNOWN");
+    expect(queryCalls).toBe(2);
   });
 
   it("rejects SUCCESS when post-action query fails or trade has no pre-action snapshot (UNKNOWN)", async () => {
@@ -306,7 +393,7 @@ describe("PAYUNi trade/close actions — refundPayment, capturePayment, cancelCa
         calls++;
         if (calls === 1) {
           return HttpResponse.json(
-            paySuccess(queryTradePayload({ TradeNo: "UNI1", RemainAmt: "100" })),
+            paySuccess(queryTradePayload({ TradeNo: "UNI1", RemainAmt: "100", RefundAmt: "0" })),
           );
         }
         return HttpResponse.error();
@@ -320,10 +407,9 @@ describe("PAYUNi trade/close actions — refundPayment, capturePayment, cancelCa
         ),
       ),
     );
-    expect(
-      (await fail(testProvider().refundPayment({ orderId: "o", tradeNo: "UNI1", amount: 100 })))
-        .code,
-    ).toBe("UNKNOWN");
+    expect((await fail(testProvider().refundPayment({ tradeNo: "UNI1", amount: 100 }))).code).toBe(
+      "UNKNOWN",
+    );
 
     registerNonexistentQueryHandler();
     server.use(
@@ -336,10 +422,9 @@ describe("PAYUNi trade/close actions — refundPayment, capturePayment, cancelCa
         ),
       ),
     );
-    expect(
-      (await fail(testProvider().refundPayment({ orderId: "o", tradeNo: "UNI1", amount: 100 })))
-        .code,
-    ).toBe("UNKNOWN");
+    expect((await fail(testProvider().refundPayment({ tradeNo: "UNI1", amount: 100 }))).code).toBe(
+      "UNKNOWN",
+    );
   });
 
   it("maps signed CLOSE03001 to NOT_FOUND only when MerID, TradeNo, and CloseType all match", async () => {
@@ -354,9 +439,7 @@ describe("PAYUNi trade/close actions — refundPayment, capturePayment, cancelCa
         ),
       ),
     );
-    const err = await fail(
-      testProvider().refundPayment({ orderId: "o", tradeNo: "UNI1", amount: 100 }),
-    );
+    const err = await fail(testProvider().refundPayment({ tradeNo: "UNI1", amount: 100 }));
     expect(err.code).toBe("NOT_FOUND");
     expect(err.rawCode).toBe("CLOSE03001");
     expect(err.rawMessage).toBe("處理失敗，查無符合訂單");
@@ -365,10 +448,9 @@ describe("PAYUNi trade/close actions — refundPayment, capturePayment, cancelCa
   it("rejects unsigned or incomplete/mismatched CLOSE03001 with UNKNOWN rather than NOT_FOUND", async () => {
     registerNonexistentQueryHandler();
     server.use(http.post(CLOSE_URL, () => HttpResponse.json(payError("CLOSE03001", "not found"))));
-    expect(
-      (await fail(testProvider().refundPayment({ orderId: "o", tradeNo: "UNI1", amount: 100 })))
-        .code,
-    ).toBe("UNKNOWN");
+    expect((await fail(testProvider().refundPayment({ tradeNo: "UNI1", amount: 100 }))).code).toBe(
+      "UNKNOWN",
+    );
 
     for (const payload of [
       `Status=CLOSE03001&Message=查無&MerID=${MERCHANT}&TradeNo=OTHER&CloseType=2`,
@@ -379,8 +461,7 @@ describe("PAYUNi trade/close actions — refundPayment, capturePayment, cancelCa
         http.post(CLOSE_URL, () => HttpResponse.json(signedEnvelope("CLOSE03001", payload))),
       );
       expect(
-        (await fail(testProvider().refundPayment({ orderId: "o", tradeNo: "UNI1", amount: 100 })))
-          .code,
+        (await fail(testProvider().refundPayment({ tradeNo: "UNI1", amount: 100 }))).code,
       ).toBe("UNKNOWN");
     }
   });
@@ -388,7 +469,9 @@ describe("PAYUNi trade/close actions — refundPayment, capturePayment, cancelCa
   it("rejects missing TradeNo/CloseType in SUCCESS payloads (prevents notify/payment replay)", async () => {
     server.use(
       http.post(QUERY_URL, () =>
-        HttpResponse.json(paySuccess(queryTradePayload({ TradeNo: "UNI1", RemainAmt: "100" }))),
+        HttpResponse.json(
+          paySuccess(queryTradePayload({ TradeNo: "UNI1", RemainAmt: "100", RefundAmt: "0" })),
+        ),
       ),
     );
     for (const payload of [
@@ -397,37 +480,35 @@ describe("PAYUNi trade/close actions — refundPayment, capturePayment, cancelCa
     ]) {
       server.use(http.post(CLOSE_URL, () => HttpResponse.json(signedEnvelope("SUCCESS", payload))));
       expect(
-        (await fail(testProvider().refundPayment({ orderId: "o", tradeNo: "UNI1", amount: 100 })))
-          .code,
+        (await fail(testProvider().refundPayment({ tradeNo: "UNI1", amount: 100 }))).code,
       ).toBe("UNKNOWN");
     }
   });
 
-  it("validates signed identity fields before mapping errors, while allowing general validation errors to omit TradeNo", async () => {
+  it("requires exact signed trade identity before mapping non-AUTH errors and rejects conflicts as UNKNOWN", async () => {
     registerNonexistentQueryHandler();
     server.use(
       http.post(CLOSE_URL, () =>
         HttpResponse.json(
           signedEnvelope(
             "CLOSE02015",
-            `Status=CLOSE02015&Message=執行類別，數值錯誤&MerID=${MERCHANT}`,
+            `Status=CLOSE02015&Message=執行類別，數值錯誤&MerID=${MERCHANT}&TradeNo=UNI1&CloseType=2`,
           ),
         ),
       ),
     );
-    const valErr = await fail(
-      testProvider().refundPayment({ orderId: "o", tradeNo: "UNI1", amount: 100 }),
-    );
+    const valErr = await fail(testProvider().refundPayment({ tradeNo: "UNI1", amount: 100 }));
     expect(valErr.code).toBe("VALIDATION");
     expect(valErr.rawCode).toBe("CLOSE02015");
 
-    // Signed errors naming another merchant/trade/action/amount/timestamp must reject as UNKNOWN
+    // Incomplete or conflicting signed errors must reject as UNKNOWN
     for (const badErrorPayload of [
-      `Status=CLOSE02015&Message=err&MerID=OTHERMER`,
-      `Status=CLOSE02015&Message=err&MerID=${MERCHANT}&TradeNo=OTHER`,
+      `Status=CLOSE02015&Message=merchant-only&MerID=${MERCHANT}`,
+      `Status=CLOSE02015&Message=err&MerID=OTHERMER&TradeNo=UNI1&CloseType=2`,
+      `Status=CLOSE02015&Message=err&MerID=${MERCHANT}&TradeNo=OTHER&CloseType=2`,
       `Status=CLOSE02015&Message=err&MerID=${MERCHANT}&TradeNo=UNI1&CloseType=1`,
-      `Status=CLOSE02015&Message=err&MerID=${MERCHANT}&TradeAmt=999`,
-      `Status=CLOSE02015&Message=err&MerID=${MERCHANT}&Timestamp=1`,
+      `Status=CLOSE02015&Message=err&MerID=${MERCHANT}&TradeNo=UNI1&CloseType=2&TradeAmt=999`,
+      `Status=CLOSE02015&Message=err&MerID=${MERCHANT}&TradeNo=UNI1&CloseType=2&Timestamp=1`,
       `Status=CLOSE02015&Message=no-merid`,
     ]) {
       server.use(
@@ -436,8 +517,7 @@ describe("PAYUNi trade/close actions — refundPayment, capturePayment, cancelCa
         ),
       );
       expect(
-        (await fail(testProvider().refundPayment({ orderId: "o", tradeNo: "UNI1", amount: 100 })))
-          .code,
+        (await fail(testProvider().refundPayment({ tradeNo: "UNI1", amount: 100 }))).code,
       ).toBe("UNKNOWN");
     }
 
@@ -448,27 +528,23 @@ describe("PAYUNi trade/close actions — refundPayment, capturePayment, cancelCa
         ),
       ),
     );
-    const authErr = await fail(
-      testProvider().refundPayment({ orderId: "o", tradeNo: "UNI1", amount: 100 }),
-    );
+    const authErr = await fail(testProvider().refundPayment({ tradeNo: "UNI1", amount: 100 }));
     expect(authErr.code).toBe("AUTH");
   });
 
-  it("maps other decrypted error Status to PROVIDER when identity holds", async () => {
+  it("maps other decrypted error Status to PROVIDER when exact identity holds", async () => {
     registerNonexistentQueryHandler();
     server.use(
       http.post(CLOSE_URL, () =>
         HttpResponse.json(
           signedEnvelope(
             "CLOSE03009",
-            `Status=CLOSE03009&Message=rejected&MerID=${MERCHANT}&TradeNo=UNI1`,
+            `Status=CLOSE03009&Message=rejected&MerID=${MERCHANT}&TradeNo=UNI1&CloseType=2`,
           ),
         ),
       ),
     );
-    const err = await fail(
-      testProvider().refundPayment({ orderId: "o", tradeNo: "UNI1", amount: 100 }),
-    );
+    const err = await fail(testProvider().refundPayment({ tradeNo: "UNI1", amount: 100 }));
     expect(isPaymentError(err)).toBe(true);
     expect(err.code).toBe("PROVIDER");
     expect(err.rawCode).toBe("CLOSE03009");
@@ -484,8 +560,7 @@ describe("PAYUNi trade/close actions — refundPayment, capturePayment, cancelCa
     ]) {
       server.use(http.post(CLOSE_URL, () => HttpResponse.json(body)));
       expect(
-        (await fail(testProvider().refundPayment({ orderId: "o", tradeNo: "UNI1", amount: 100 })))
-          .code,
+        (await fail(testProvider().refundPayment({ tradeNo: "UNI1", amount: 100 }))).code,
       ).toBe("UNKNOWN");
     }
   });
@@ -498,10 +573,9 @@ describe("PAYUNi trade/close actions — refundPayment, capturePayment, cancelCa
         HttpResponse.json({ ...signedEnvelope("SUCCESS", CLOSE_OK), HashInfo: "0".repeat(64) }),
       ),
     );
-    expect(
-      (await fail(testProvider().refundPayment({ orderId: "o", tradeNo: "UNI1", amount: 100 })))
-        .code,
-    ).toBe("UNKNOWN");
+    expect((await fail(testProvider().refundPayment({ tradeNo: "UNI1", amount: 100 }))).code).toBe(
+      "UNKNOWN",
+    );
 
     server.use(
       http.post(CLOSE_URL, () =>
@@ -512,55 +586,46 @@ describe("PAYUNi trade/close actions — refundPayment, capturePayment, cancelCa
         }),
       ),
     );
-    expect(
-      (await fail(testProvider().refundPayment({ orderId: "o", tradeNo: "UNI1", amount: 100 })))
-        .code,
-    ).toBe("UNKNOWN");
+    expect((await fail(testProvider().refundPayment({ tradeNo: "UNI1", amount: 100 }))).code).toBe(
+      "UNKNOWN",
+    );
 
     server.use(
       http.post(CLOSE_URL, () => HttpResponse.json(signedEnvelope("SUCCESS", "Message=x"))),
     );
-    expect(
-      (await fail(testProvider().refundPayment({ orderId: "o", tradeNo: "UNI1", amount: 100 })))
-        .code,
-    ).toBe("UNKNOWN");
+    expect((await fail(testProvider().refundPayment({ tradeNo: "UNI1", amount: 100 }))).code).toBe(
+      "UNKNOWN",
+    );
 
     server.use(http.post(CLOSE_URL, () => new HttpResponse("<html>", { status: 200 })));
-    expect(
-      (await fail(testProvider().refundPayment({ orderId: "o", tradeNo: "UNI1", amount: 100 })))
-        .code,
-    ).toBe("UNKNOWN");
+    expect((await fail(testProvider().refundPayment({ tradeNo: "UNI1", amount: 100 }))).code).toBe(
+      "UNKNOWN",
+    );
 
     server.use(http.post(CLOSE_URL, () => HttpResponse.json(["bad"])));
-    expect(
-      (await fail(testProvider().refundPayment({ orderId: "o", tradeNo: "UNI1", amount: 100 })))
-        .code,
-    ).toBe("UNKNOWN");
+    expect((await fail(testProvider().refundPayment({ tradeNo: "UNI1", amount: 100 }))).code).toBe(
+      "UNKNOWN",
+    );
 
     server.use(http.post(CLOSE_URL, () => new HttpResponse("oops", { status: 502 })));
-    const http502 = await fail(
-      testProvider().refundPayment({ orderId: "o", tradeNo: "UNI1", amount: 100 }),
-    );
+    const http502 = await fail(testProvider().refundPayment({ tradeNo: "UNI1", amount: 100 }));
     expect(http502.code).toBe("UNKNOWN");
     expect(http502.rawCode).toBe("502");
 
     server.use(http.post(CLOSE_URL, () => HttpResponse.error()));
-    expect(
-      (await fail(testProvider().refundPayment({ orderId: "o", tradeNo: "UNI1", amount: 100 })))
-        .code,
-    ).toBe("UNKNOWN");
+    expect((await fail(testProvider().refundPayment({ tradeNo: "UNI1", amount: 100 }))).code).toBe(
+      "UNKNOWN",
+    );
 
-    // Broken response body stream after 200 OK headers -> UNKNOWN
     const brokenStream = new ReadableStream({
       start(controller) {
         controller.error(new Error("socket reset during body read"));
       },
     });
     server.use(http.post(CLOSE_URL, () => new HttpResponse(brokenStream, { status: 200 })));
-    expect(
-      (await fail(testProvider().refundPayment({ orderId: "o", tradeNo: "UNI1", amount: 100 })))
-        .code,
-    ).toBe("UNKNOWN");
+    expect((await fail(testProvider().refundPayment({ tradeNo: "UNI1", amount: 100 }))).code).toBe(
+      "UNKNOWN",
+    );
   });
 
   it("propagates pre-mutation getPayment AUTH/NETWORK errors instead of sending trade/close", async () => {
@@ -573,9 +638,7 @@ describe("PAYUNi trade/close actions — refundPayment, capturePayment, cancelCa
       }),
     );
 
-    const err = await fail(
-      testProvider().refundPayment({ orderId: "o", tradeNo: "UNI1", amount: 100 }),
-    );
+    const err = await fail(testProvider().refundPayment({ tradeNo: "UNI1", amount: 100 }));
     expect(err.code).toBe("NETWORK");
     expect(closeSent).toBe(false);
   });
@@ -588,7 +651,9 @@ describe("PAYUNi trade/close actions — refundPayment, capturePayment, cancelCa
         return HttpResponse.json(
           paySuccess(
             queryTradePayload(
-              calls === 1 ? { RemainAmt: "100" } : { RemainAmt: "0", RefundAmt: "100" },
+              calls === 1
+                ? { RemainAmt: "100", RefundAmt: "0" }
+                : { RemainAmt: "0", RefundAmt: "100" },
             ),
           ),
         );
@@ -618,9 +683,7 @@ describe("PAYUNi trade/close actions — refundPayment, capturePayment, cancelCa
       { tradeNo: "UNI1", amount: 0 },
       { tradeNo: "UNI1", amount: 10.5 },
     ]) {
-      expect((await fail(testProvider().refundPayment({ orderId: "o", ...bad }))).code).toBe(
-        "VALIDATION",
-      );
+      expect((await fail(testProvider().refundPayment(bad))).code).toBe("VALIDATION");
     }
     for (const badClose of [
       { tradeNo: "", amount: 100 },

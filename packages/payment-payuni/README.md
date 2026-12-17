@@ -73,11 +73,12 @@ if (notify.success) {
 
 ```ts
 await payuni.refundPayment({ orderId: "ORDER-123", amount: 100 }); // resolves TradeNo via getPayment
-await payuni.refundPayment({ orderId: "ORDER-123", tradeNo, amount: 100 }); // CloseType=2
+await payuni.refundPayment({ tradeNo, amount: 100 }); // direct TradeNo (no orderId needed)
+await payuni.refundPayment({ orderId: "ORDER-123", tradeNo, amount: 100 }); // cross-checks both
 await payuni.capturePayment({ tradeNo, amount: 100 }); // CloseType=1
 await payuni.cancelCapture({ tradeNo, amount: 100 }); // CloseType=-1
 await payuni.cancelRefund({ tradeNo, amount: 100 }); // CloseType=-2
 await payuni.cancelAuthorization({ tradeNo }); // trade/cancel
 ```
 
-`UNKNOWN` means the request may have reached PAYUNi but the outcome could not be verified (transport/stream error, non-2xx HTTP, unsigned envelope, bad `HashInfo`, not decryptable, missing/conflicting signed identifiers, failed pre/post reconciliation, non-JSON) — query the trade before retrying. `CLOSE03001` / `CANCEL03001` map to `NOT_FOUND` only when signed and matched to the exact `MerID` / `TradeNo` / `CloseType`.
+`UNKNOWN` means the request may have reached PAYUNi but the outcome could not be verified (transport/stream error, non-2xx HTTP, unsigned envelope, bad `HashInfo`, not decryptable, missing/conflicting signed identifiers, missing/unmatched pre/post amount delta, non-JSON) — query the trade before retrying. `CLOSE03001` / `CANCEL03001` map to `NOT_FOUND` only when signed and matched to the exact `MerID` / `TradeNo` / `CloseType`. (Note: PAYUNi's v1.0/v2.0 API responses omit request `Timestamp` on `trade/query` `SUCCESS` and `trade/close`/`trade/cancel`, so authentication relies on TLS + `HashInfo` + AES-GCM + pre/post balance delta reconciliation.)
