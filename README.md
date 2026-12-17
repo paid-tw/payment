@@ -15,14 +15,14 @@
 
 ## 套件
 
-| 套件                                                       | 角色                                                                        |
-| ---------------------------------------------------------- | --------------------------------------------------------------------------- |
-| [`@paid-tw/payment`](./packages/payment)                   | core：型別、`PaymentProvider`、capabilities、`PaymentError`、`MockProvider` |
-| [`@paid-tw/payment-ecpay`](./packages/payment-ecpay)       | ECPay 綠界 — 四條產品線、四個 factory（見下）                               |
-| [`@paid-tw/payment-payuni`](./packages/payment-payuni)     | PAYUNi 統一金流 — 目前只有 trade query；create / refund 會丟 `UNSUPPORTED`  |
-| [`@paid-tw/payment-newebpay`](./packages/payment-newebpay) | NewebPay 藍新 — MPG 幕前支付 + 信用卡定期定額，兩個 factory（見下）         |
-| [`@paid-tw/payment-linepay`](./packages/payment-linepay)   | LINE Pay — Online API v4：request → redirect → confirm，無背景通知（見下）  |
-| [`@paid-tw/payment-zingala`](./packages/payment-zingala)   | 中租零卡分期 — 無卡分期（BNPL）：核貸流程，另一組介面（見下）               |
+| 套件                                                       | 角色                                                                                  |
+| ---------------------------------------------------------- | ------------------------------------------------------------------------------------- |
+| [`@paid-tw/payment`](./packages/payment)                   | core：型別、`PaymentProvider`、capabilities、`PaymentError`、`MockProvider`           |
+| [`@paid-tw/payment-ecpay`](./packages/payment-ecpay)       | ECPay 綠界 — 四條產品線、四個 factory（見下）                                         |
+| [`@paid-tw/payment-payuni`](./packages/payment-payuni)     | PAYUNi 統一金流 — UPP 付款表單（信用卡）、trade query、付款通知驗章、請退款／取消授權 |
+| [`@paid-tw/payment-newebpay`](./packages/payment-newebpay) | NewebPay 藍新 — MPG 幕前支付 + 信用卡定期定額，兩個 factory（見下）                   |
+| [`@paid-tw/payment-linepay`](./packages/payment-linepay)   | LINE Pay — Online API v4：request → redirect → confirm，無背景通知（見下）            |
+| [`@paid-tw/payment-zingala`](./packages/payment-zingala)   | 中租零卡分期 — 無卡分期（BNPL）：核貸流程，另一組介面（見下）                         |
 
 只需安裝你會用到的供應商。**core 永不依賴 adapters**；由 CLI / app compose。
 
