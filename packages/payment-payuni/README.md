@@ -16,3 +16,10 @@ const payuni = createPayuniProvider({
 
 const data = await payuni.getPayment({ merTradeNo: "ORDER-123" });
 ```
+
+`getPayment` trusts only the encrypted payload: `HashInfo` is checked before
+decrypting, the decrypted `Status` decides the result, and signed results must
+match the queried merchant and order ID. `NOT_FOUND` (`QUERY03001`) is reported
+only when the signed payload says so and matches the queried merchant, order ID,
+and exact request timestamp; a bare, unsigned `QUERY03001` or an uncorrelated
+replay rejects with `PROVIDER`, since the order may exist.

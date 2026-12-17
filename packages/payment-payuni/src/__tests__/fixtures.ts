@@ -58,3 +58,34 @@ export const QUERY_QS_JSON_RESULT = [
     ]),
   )}`,
 ].join("&");
+
+/**
+ * Verbatim `QUERY03001` decrypted querystrings recorded from PAYUNi sandbox
+ * (`POST /api/trade/query`, 2026-12-15; `MerID` redacted to `TESTMER01`).
+ */
+export const QUERY_NOT_FOUND_MER_TRADE_NO =
+  "Status=QUERY03001&Message=%E6%9F%A5%E7%84%A1%E7%AC%A6%E5%90%88%E8%A8%82%E5%96%AE%E8%B3%87%E6%96%99&MerID=TESTMER01&MerTradeNo=paidnope1797359630&Timestamp=1797359630";
+
+export const QUERY_NOT_FOUND_TRADE_NO =
+  "Status=QUERY03001&Message=%E6%9F%A5%E7%84%A1%E7%AC%A6%E5%90%88%E8%A8%82%E5%96%AE%E8%B3%87%E6%96%99&MerID=TESTMER01&TradeNo=1700000000000000001&Timestamp=1797359630";
+
+/**
+ * Derive a `QUERY03001` payload from the recorded sandbox template above,
+ * substituting only the request-dependent values (`MerID`, `MerTradeNo`/`TradeNo`,
+ * `Timestamp`).
+ */
+export function queryNotFoundPayload(fields: {
+  merId: string;
+  merTradeNo?: string;
+  tradeNo?: string;
+  timestamp: string;
+}): string {
+  const template =
+    fields.tradeNo !== undefined ? QUERY_NOT_FOUND_TRADE_NO : QUERY_NOT_FOUND_MER_TRADE_NO;
+  const params = new URLSearchParams(template);
+  params.set("MerID", fields.merId);
+  if (fields.merTradeNo !== undefined) params.set("MerTradeNo", fields.merTradeNo);
+  if (fields.tradeNo !== undefined) params.set("TradeNo", fields.tradeNo);
+  params.set("Timestamp", fields.timestamp);
+  return params.toString();
+}
