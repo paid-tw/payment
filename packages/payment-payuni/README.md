@@ -69,9 +69,10 @@ if (notify.success) {
 
 ## trade/close & cancelAuthorization — card actions
 
-All close/cancel actions require PAYUNi's `TradeNo` (UNi 序號) and accept only a verified, identity-matched payload whose decrypted `Status` is `SUCCESS`:
+`refundPayment` accepts either `tradeNo` directly or an `orderId` (which resolves `TradeNo` via `getPayment`). Other close/cancel actions take PAYUNi's `TradeNo` (UNi 序號). All actions accept only a verified, identity-matched, request-reconciled reply whose decrypted `Status` is `SUCCESS`:
 
 ```ts
+await payuni.refundPayment({ orderId: "ORDER-123", amount: 100 }); // resolves TradeNo via getPayment
 await payuni.refundPayment({ orderId: "ORDER-123", tradeNo, amount: 100 }); // CloseType=2
 await payuni.capturePayment({ tradeNo, amount: 100 }); // CloseType=1
 await payuni.cancelCapture({ tradeNo, amount: 100 }); // CloseType=-1
@@ -79,4 +80,4 @@ await payuni.cancelRefund({ tradeNo, amount: 100 }); // CloseType=-2
 await payuni.cancelAuthorization({ tradeNo }); // trade/cancel
 ```
 
-`UNKNOWN` means the request may have reached PAYUNi but the reply could not be verified (unsigned `SUCCESS`, bad `HashInfo`, not decryptable, missing `Status`, identity mismatch, non-JSON) — query the trade before retrying. `CLOSE03001` / `CANCEL03001` map to `NOT_FOUND` only when signed and matched to the request.
+`UNKNOWN` means the request may have reached PAYUNi but the outcome could not be verified (transport/stream error, non-2xx HTTP, unsigned envelope, bad `HashInfo`, not decryptable, missing/conflicting signed identifiers, failed pre/post reconciliation, non-JSON) — query the trade before retrying. `CLOSE03001` / `CANCEL03001` map to `NOT_FOUND` only when signed and matched to the exact `MerID` / `TradeNo` / `CloseType`.
