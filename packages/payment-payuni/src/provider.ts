@@ -45,16 +45,34 @@ export function createPayuniProvider(config: ProviderRuntimeConfig): PaymentProv
     async getPayment(input: GetPaymentRequest): Promise<NormalizedPaymentData> {
       assertSupports("payuni", CAPABILITIES, "GET_PAYMENT");
       const { merchantId, hashKey, hashIv } = requireCredentials(config);
-      if (!input.merTradeNo && !input.tradeNo) {
+      // Snapshot request identifiers before await so post-response correlation
+      // stays immune if the caller mutates `input` while fetch is in flight.
+      const sentMerTradeNo = input.merTradeNo || undefined;
+      const sentTradeNo = input.tradeNo || undefined;
+      if (!sentMerTradeNo && !sentTradeNo) {
         throw new PaymentError("VALIDATION", "PAYUNi 查詢需要提供 MerTradeNo 或 TradeNo", "payuni");
       }
+      if (sentMerTradeNo && sentTradeNo) {
+        throw new PaymentError(
+          "VALIDATION",
+          "PAYUNi 查詢請擇一提供 MerTradeNo 或 TradeNo，不可同時送入",
+          "payuni",
+        );
+      }
 
+      const sentTimestamp = nextQueryTimestamp(merchantId, sentMerTradeNo, sentTradeNo);
+      const queryContext: PayuniQueryContext = {
+        merchantId,
+        merTradeNo: sentMerTradeNo,
+        tradeNo: sentTradeNo,
+        timestamp: sentTimestamp,
+      };
       const params = new URLSearchParams({
         MerID: merchantId,
-        Timestamp: String(Math.floor(Date.now() / 1000)),
+        Timestamp: sentTimestamp,
       });
-      if (input.merTradeNo) params.set("MerTradeNo", input.merTradeNo);
-      if (input.tradeNo) params.set("TradeNo", input.tradeNo);
+      if (sentMerTradeNo) params.set("MerTradeNo", sentMerTradeNo);
+      if (sentTradeNo) params.set("TradeNo", sentTradeNo);
 
       const encryptInfo = encrypt(params.toString(), hashKey, hashIv);
       const hashInfo = generateHashInfo(encryptInfo, hashKey, hashIv);
@@ -87,56 +105,226 @@ export function createPayuniProvider(config: ProviderRuntimeConfig): PaymentProv
         );
       }
 
-      const result = (await response.json()) as PayuniQueryResponse;
+      const text = await response.text();
       if (process.env.PAID_DEBUG === "1") {
         console.error("[payuni] status:", response.status);
-        console.error("[payuni] response:", JSON.stringify(result));
+        console.error("[payuni] response:", text);
+      }
+      let result: PayuniQueryResponse;
+      try {
+        const body: unknown = JSON.parse(text);
+        if (!body || typeof body !== "object" || Array.isArray(body)) {
+          throw new Error("expected JSON object");
+        }
+        result = body as PayuniQueryResponse;
+      } catch (err) {
+        throw new PaymentError("PROVIDER", "PAYUNi 回應格式無效（非 JSON）", "payuni", {
+          raw: text,
+          cause: err,
+        });
       }
 
-      if (result.Status && result.Status !== "SUCCESS") {
-        const rawMessage = PAYUNI_QUERY_ERRORS[result.Status] ?? result.Message ?? "未知錯誤";
-        throw new PaymentError(
-          mapQueryStatusToCode(result.Status),
-          `${result.Status}: ${rawMessage}`,
-          "payuni",
-          { rawCode: result.Status, rawMessage, raw: result },
-        );
+      // The outer Status is not signed; only the EncryptInfo payload is (GCM tag
+      // + HashInfo). Conclusions about the order come from the verified payload.
+      if (typeof result.EncryptInfo !== "string" || !result.EncryptInfo) {
+        if (result.Status === "QUERY03001") {
+          // A "not found" nobody signed. The sandbox sends QUERY03001 with an
+          // encrypted payload, so a bare one cannot be confirmed.
+          throw new PaymentError(
+            "PROVIDER",
+            "PAYUNi 回應查無訂單（QUERY03001）但沒有可驗證的加密內容，無法確認",
+            "payuni",
+            {
+              rawCode: result.Status,
+              rawMessage: result.Message || PAYUNI_QUERY_ERRORS.QUERY03001,
+              raw: result,
+            },
+          );
+        }
+        if (result.Status && result.Status !== "SUCCESS") {
+          throw queryStatusError(result.Status, result.Message, result);
+        }
+        throw new PaymentError("PROVIDER", "PAYUNi 回應缺少可解析資料", "payuni", { raw: result });
       }
 
-      const decrypted = result.EncryptInfo
-        ? tryDecrypt(result.EncryptInfo, hashKey, hashIv)
-        : undefined;
-      if (decrypted?.error) {
-        throw new PaymentError("PROVIDER", `PAYUNi 回應解密失敗: ${decrypted.error}`, "payuni", {
+      if (!verifyHashInfo(result.EncryptInfo, result.HashInfo, hashKey, hashIv)) {
+        throw new PaymentError("AUTH", "PAYUNi 回應 HashInfo 驗證失敗", "payuni", {
+          rawCode: result.Status,
           raw: result,
         });
       }
 
-      const parsed = decrypted?.value ? parseDecryptedPayload(decrypted.value) : undefined;
-      if (!parsed) {
+      const decrypted = tryDecrypt(result.EncryptInfo, hashKey, hashIv);
+      if (decrypted.error !== undefined) {
+        throw new PaymentError("PROVIDER", `PAYUNi 回應解密失敗: ${decrypted.error}`, "payuni", {
+          raw: result,
+        });
+      }
+      if (process.env.PAID_DEBUG === "1") {
+        console.error("[payuni] decrypted:", decrypted.value);
+      }
+
+      const parsed = parseDecryptedPayload(decrypted.value);
+      if (Object.keys(parsed).length === 0) {
         throw new PaymentError("PROVIDER", "PAYUNi 回應缺少可解析資料", "payuni", { raw: result });
+      }
+      // The decrypted Status wins over the outer one. Without it, only an outer
+      // SUCCESS backed by authenticated order data matching this query is accepted.
+      const status =
+        asString(parsed.Status) ??
+        (result.Status === "SUCCESS" && hasAuthenticatedOrderData(parsed, queryContext)
+          ? "SUCCESS"
+          : "");
+      if (!status) {
+        throw new PaymentError(
+          "PROVIDER",
+          "PAYUNi 回應的加密內容沒有 Status，無法確認查詢結果",
+          "payuni",
+          { rawCode: result.Status, raw: result },
+        );
+      }
+      if (status === "QUERY03001" && !matchesNotFoundRequest(parsed, queryContext)) {
+        throw new PaymentError(
+          "PROVIDER",
+          "PAYUNi 回應查無訂單（QUERY03001）但無法核對請求識別資訊，無法確認",
+          "payuni",
+          {
+            rawCode: status,
+            rawMessage: (asString(parsed.Message) || undefined) ?? PAYUNI_QUERY_ERRORS[status],
+            raw: result,
+          },
+        );
+      }
+      if (status !== "SUCCESS") {
+        throw queryStatusError(status, asString(parsed.Message), result);
+      }
+      if (!matchesQueryResult(parsed, queryContext)) {
+        throw new PaymentError(
+          "PROVIDER",
+          "PAYUNi 回應的訂單資料與查詢請求不符，無法確認",
+          "payuni",
+          {
+            rawCode: result.Status,
+            raw: result,
+          },
+        );
       }
       return normalizeQueryResult(parsed);
     },
   };
 }
 
+type PayuniQueryContext = {
+  merchantId: string;
+  merTradeNo?: string;
+  tradeNo?: string;
+  timestamp: string;
+};
+
+function matchesQueryResult(
+  parsed: Record<string, unknown>,
+  queryContext: PayuniQueryContext,
+): boolean {
+  const parsedMerId = asString(parsed.MerID);
+  if (parsedMerId !== undefined && parsedMerId !== queryContext.merchantId) return false;
+  const first = extractFirstResult(parsed);
+  const resultMerId = asString(first?.MerID);
+  if (resultMerId !== undefined && resultMerId !== queryContext.merchantId) return false;
+  if (parsedMerId === undefined && resultMerId === undefined) return false;
+  if (queryContext.merTradeNo && asString(first?.MerTradeNo) !== queryContext.merTradeNo) {
+    return false;
+  }
+  if (queryContext.tradeNo && asString(first?.TradeNo) !== queryContext.tradeNo) {
+    return false;
+  }
+  return true;
+}
+
+function hasAuthenticatedOrderData(
+  parsed: Record<string, unknown>,
+  queryContext: PayuniQueryContext,
+): boolean {
+  if (!matchesQueryResult(parsed, queryContext)) return false;
+  const first = extractFirstResult(parsed);
+  return Boolean(asString(first?.TradeStatus));
+}
+
+const MAX_TRACKED_QUERY_TIMESTAMPS = 1024;
+const lastQueryTimestampSec = new Map<string, number>();
+
+/**
+ * Guarantee strictly increasing per-order integer-second timestamps across
+ * provider instances so two queries within the same wall-clock second cannot
+ * accept a replayed `QUERY03001` envelope.
+ */
+function nextQueryTimestamp(
+  merchantId: string,
+  merTradeNo: string | undefined,
+  tradeNo: string | undefined,
+): string {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const key = `${merchantId}\0${merTradeNo ?? ""}\0${tradeNo ?? ""}`;
+  const prev = lastQueryTimestampSec.get(key);
+  const next = prev !== undefined && prev >= nowSec ? prev + 1 : nowSec;
+  lastQueryTimestampSec.delete(key);
+  lastQueryTimestampSec.set(key, next);
+  if (lastQueryTimestampSec.size > MAX_TRACKED_QUERY_TIMESTAMPS) {
+    const oldest = lastQueryTimestampSec.keys().next().value;
+    if (oldest !== undefined) lastQueryTimestampSec.delete(oldest);
+  }
+  return String(next);
+}
+
+function matchesNotFoundRequest(
+  parsed: Record<string, unknown>,
+  queryContext: PayuniQueryContext,
+): boolean {
+  if (asString(parsed.MerID) !== queryContext.merchantId) return false;
+  const parsedMerTradeNo = asString(parsed.MerTradeNo);
+  const parsedTradeNo = asString(parsed.TradeNo);
+  if (queryContext.merTradeNo) {
+    if (parsedMerTradeNo !== queryContext.merTradeNo) return false;
+  } else if (parsedMerTradeNo !== undefined) {
+    return false;
+  }
+  if (queryContext.tradeNo) {
+    if (parsedTradeNo !== queryContext.tradeNo) return false;
+  } else if (parsedTradeNo !== undefined) {
+    return false;
+  }
+  return asString(parsed.Timestamp) === queryContext.timestamp;
+}
+
 function requireCredentials(config: ProviderRuntimeConfig) {
-  const { merchantId, hashKey, hashIv } = config;
+  const merchantId = config.merchantId?.trim();
+  const hashKey = config.hashKey?.trim();
+  const hashIv = config.hashIv?.trim();
   if (!merchantId || !hashKey || !hashIv) {
     throw new PaymentError("AUTH", "缺少 PAYUNi 憑證（MerchantID / HashKey / HashIV）", "payuni");
   }
   return { merchantId, hashKey, hashIv };
 }
 
-/** Map a PAYUNi `QUERYxxxxx` status onto a stable {@link PaymentErrorCode}. */
+function queryStatusError(status: string, message: string | undefined, raw: unknown) {
+  const rawMessage = (message || undefined) ?? PAYUNI_QUERY_ERRORS[status] ?? "未知錯誤";
+  return new PaymentError(mapQueryStatusToCode(status), `${status}: ${rawMessage}`, "payuni", {
+    rawCode: status,
+    rawMessage,
+    raw,
+  });
+}
+
+/** Map a PAYUNi `QUERYxxxxx` / gateway `DEF01xxx` status onto a stable {@link PaymentErrorCode}. */
 function mapQueryStatusToCode(status: string): PaymentErrorCode {
   switch (status) {
     case "QUERY01002": // 資料 HASH 比對不符合
     case "QUERY01005": // 查無符合商店資料
+    case "DEF01005": // 查無符合商店資料（實測沙盒／正式區回傳碼）
+    case "DEF01007": // Hash 比對不符合（實測沙盒回傳碼）
       return "AUTH";
     case "QUERY01003": // 資料解密失敗
     case "QUERY01004": // 解密資料不存在
+    case "DEF01002": // 資料解密失敗（實測沙盒回傳碼）
       return "PROVIDER";
     case "QUERY03001": // 查無符合訂單資料
       return "NOT_FOUND";
@@ -149,8 +337,8 @@ function mapQueryStatusToCode(status: string): PaymentErrorCode {
 }
 
 function encrypt(data: string, hashKey: string, hashIv: string): string {
-  const key = Buffer.from(hashKey.trim(), "utf8");
-  const iv = Buffer.from(hashIv.trim(), "utf8");
+  const key = Buffer.from(hashKey, "utf8");
+  const iv = Buffer.from(hashIv, "utf8");
   const cipher = crypto.createCipheriv("aes-256-gcm", key, iv);
   const encrypted = Buffer.concat([cipher.update(data, "utf8"), cipher.final()]);
   const tag = cipher.getAuthTag();
@@ -166,15 +354,32 @@ function generateHashInfo(encryptInfo: string, hashKey: string, hashIv: string):
     .toUpperCase();
 }
 
-function tryDecrypt(encryptedHex: string, hashKey: string, hashIv: string) {
+/** Constant-time check of a response's HashInfo against its EncryptInfo. */
+function verifyHashInfo(
+  encryptInfo: string,
+  hashInfo: unknown,
+  hashKey: string,
+  hashIv: string,
+): boolean {
+  if (typeof hashInfo !== "string" || !hashInfo) return false;
+  const expected = Buffer.from(generateHashInfo(encryptInfo, hashKey, hashIv), "utf8");
+  const actual = Buffer.from(hashInfo.toUpperCase(), "utf8");
+  return expected.length === actual.length && crypto.timingSafeEqual(expected, actual);
+}
+
+function tryDecrypt(
+  encryptedHex: string,
+  hashKey: string,
+  hashIv: string,
+): { value: string; error?: undefined } | { value?: undefined; error: string } {
   try {
     const raw = Buffer.from(encryptedHex, "hex").toString("utf8");
     const [encryptedBase64, tagBase64] = raw.split(":::");
     if (!encryptedBase64 || !tagBase64) {
       return { error: "invalid_encrypted_format" };
     }
-    const key = Buffer.from(hashKey.trim(), "utf8");
-    const iv = Buffer.from(hashIv.trim(), "utf8");
+    const key = Buffer.from(hashKey, "utf8");
+    const iv = Buffer.from(hashIv, "utf8");
     const decipher = crypto.createDecipheriv("aes-256-gcm", key, iv);
     decipher.setAuthTag(Buffer.from(tagBase64, "base64"));
     const decrypted = Buffer.concat([
@@ -340,6 +545,9 @@ function asNumber(input: unknown): number | undefined {
 }
 
 const PAYUNI_QUERY_ERRORS: Record<string, string> = {
+  DEF01002: "資料解密失敗",
+  DEF01005: "查無符合商店資料",
+  DEF01007: "Hash比對不符合",
   QUERY01001: "未有商店代號",
   QUERY01002: "資料 HASH 比對不符合",
   QUERY01003: "資料解密失敗",
