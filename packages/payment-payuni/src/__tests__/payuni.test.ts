@@ -290,7 +290,7 @@ describe("PAYUNi getPayment — success shapes", () => {
 });
 
 describe("PAYUNi getPayment — request signing", () => {
-  it("sends Version 2.0 + an encrypted, hashed body carrying MerTradeNo and TradeNo", async () => {
+  it("sends Version 2.0 + an encrypted, hashed body carrying MerTradeNo or TradeNo", async () => {
     let captured: ReturnType<typeof parseRequest> | undefined;
     server.use(
       http.post(QUERY_URL, async ({ request }) => {
@@ -299,14 +299,18 @@ describe("PAYUNi getPayment — request signing", () => {
       }),
     );
 
-    await testProvider().getPayment({ merTradeNo: "ORDER-123", tradeNo: "UNI20260630000001" });
+    await testProvider().getPayment({ merTradeNo: "ORDER-123" });
 
     expect(captured?.merId).toBe("TESTMER01");
     expect(captured?.version).toBe("2.0");
     expect(captured?.hashInfo).toMatch(/^[0-9A-F]{64}$/); // SHA-256 hex, upper
     expect(captured?.params.MerTradeNo).toBe("ORDER-123");
-    expect(captured?.params.TradeNo).toBe("UNI20260630000001");
+    expect(captured?.params.TradeNo).toBeUndefined();
     expect(captured?.params.Timestamp).toMatch(/^\d+$/);
+
+    await testProvider().getPayment({ tradeNo: "UNI20260630000001" });
+    expect(captured?.params.TradeNo).toBe("UNI20260630000001");
+    expect(captured?.params.MerTradeNo).toBeUndefined();
   });
 });
 
@@ -339,59 +343,92 @@ describe("PAYUNi getPayment — error mapping", () => {
     }
   });
 
-  it("maps a verified, request-correlated QUERY03001 (查無訂單) to NOT_FOUND, preserving raw envelope", async () => {
-    // Field-exact sandbox shape: outer and decrypted Status are both QUERY03001,
-    // and the decrypted querystring echoes MerID, MerTradeNo, and Timestamp.
-    let envelope: ReturnType<typeof signedEnvelope> | undefined;
-    server.use(
-      http.post(QUERY_URL, async ({ request }) => {
-        const { merId, params } = parseRequest(await request.text());
-        envelope = signedEnvelope(
-          "QUERY03001",
-          queryNotFoundPayload({
-            merId: merId ?? "",
-            merTradeNo: params.MerTradeNo ?? "",
-            timestamp: params.Timestamp ?? "",
-          }),
-        );
-        return HttpResponse.json(envelope);
-      }),
-    );
+  it("rejects same-second signed QUERY03001 replay across provider instances", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(1800000000 * 1000);
+      let firstEnvelope: ReturnType<typeof signedEnvelope> | undefined;
+      const seenTimestamps: string[] = [];
 
-    const err = await testProvider()
-      .getPayment({ merTradeNo: "NOPE" })
-      .catch((e) => e);
+      server.use(
+        http.post(QUERY_URL, async ({ request }) => {
+          const { merId, params } = parseRequest(await request.text());
+          seenTimestamps.push(params.Timestamp ?? "");
+          if (seenTimestamps.length === 1) {
+            firstEnvelope = signedEnvelope(
+              "QUERY03001",
+              queryNotFoundPayload({
+                merId: merId ?? "",
+                merTradeNo: params.MerTradeNo ?? "",
+                timestamp: params.Timestamp ?? "",
+              }),
+            );
+          }
+          // Replay the first query's signed QUERY03001 to the second query in the same second.
+          return HttpResponse.json(firstEnvelope);
+        }),
+      );
 
-    expect(isPaymentError(err)).toBe(true);
-    expect((err as PaymentError).code).toBe("NOT_FOUND");
-    expect((err as PaymentError).rawCode).toBe("QUERY03001");
-    expect((err as PaymentError).rawMessage).toBe("查無符合訂單資料");
-    expect((err as PaymentError).raw).toEqual(envelope);
+      const err1 = await testProvider()
+        .getPayment({ merTradeNo: "ORDER-SAME-SEC" })
+        .catch((e) => e);
+      expect((err1 as PaymentError).code).toBe("NOT_FOUND");
+
+      const err2 = await testProvider()
+        .getPayment({ merTradeNo: "ORDER-SAME-SEC" })
+        .catch((e) => e);
+      expect((err2 as PaymentError).code).toBe("PROVIDER");
+      expect((err2 as PaymentError).rawCode).toBe("QUERY03001");
+      expect(seenTimestamps).toEqual(["1800000000", "1800000001"]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
-  it("maps a verified, request-correlated QUERY03001 by tradeNo to NOT_FOUND", async () => {
+  it("rejects tradeNo-only QUERY03001 when TradeNo is missing or unexpected MerTradeNo is present", async () => {
     server.use(
       http.post(QUERY_URL, async ({ request }) => {
         const { merId, params } = parseRequest(await request.text());
         return HttpResponse.json(
           signedEnvelope(
             "QUERY03001",
-            queryNotFoundPayload({
-              merId: merId ?? "",
-              tradeNo: params.TradeNo ?? "",
-              timestamp: params.Timestamp ?? "",
-            }),
+            new URLSearchParams({
+              Status: "QUERY03001",
+              Message: "查無符合訂單資料",
+              MerID: merId ?? "",
+              MerTradeNo: "UNEXPECTED-ORDER",
+              TradeNo: params.TradeNo ?? "",
+              Timestamp: params.Timestamp ?? "",
+            }).toString(),
           ),
         );
       }),
     );
-
-    const err = await testProvider()
+    const errExtraMer = await testProvider()
       .getPayment({ tradeNo: "1700000000000000001" })
       .catch((e) => e);
+    expect((errExtraMer as PaymentError).code).toBe("PROVIDER");
 
-    expect((err as PaymentError).code).toBe("NOT_FOUND");
-    expect((err as PaymentError).rawCode).toBe("QUERY03001");
+    server.use(
+      http.post(QUERY_URL, async ({ request }) => {
+        const { merId, params } = parseRequest(await request.text());
+        return HttpResponse.json(
+          signedEnvelope(
+            "QUERY03001",
+            new URLSearchParams({
+              Status: "QUERY03001",
+              Message: "查無符合訂單資料",
+              MerID: merId ?? "",
+              Timestamp: params.Timestamp ?? "",
+            }).toString(),
+          ),
+        );
+      }),
+    );
+    const errMissingTrade = await testProvider()
+      .getPayment({ tradeNo: "1700000000000000001" })
+      .catch((e) => e);
+    expect((errMissingTrade as PaymentError).code).toBe("PROVIDER");
   });
 
   it.each([
@@ -878,13 +915,18 @@ describe("PAYUNi getPayment — error mapping", () => {
 });
 
 describe("PAYUNi getPayment — validation (no network)", () => {
-  it("rejects when neither MerTradeNo nor TradeNo is given", async () => {
+  it("rejects when neither MerTradeNo nor TradeNo is given, or when both are given", async () => {
     // No handler registered: onUnhandledRequest:"error" would throw if it hit
     // the network, so this also proves we fail before sending.
     const err = await testProvider()
       .getPayment({})
       .catch((e) => e);
     expect((err as PaymentError).code).toBe("VALIDATION");
+
+    const errBoth = await testProvider()
+      .getPayment({ merTradeNo: "ORDER-123", tradeNo: "UNI-123" })
+      .catch((e) => e);
+    expect((errBoth as PaymentError).code).toBe("VALIDATION");
   });
 
   it("rejects with AUTH when credentials are missing or whitespace-only", async () => {
