@@ -146,4 +146,33 @@ describe.skipIf(!live)("PAYUNi live trade-query (sandbox)", () => {
     expect((err as PaymentError).code).toBe("AUTH");
     expect((err as PaymentError).rawCode).toBe("DEF01005");
   });
+
+  it(
+    "back-to-back same-order queries across provider instances both return signed NOT_FOUND",
+    LIVE_OPTS,
+    async () => {
+      const id = `paidb2b${Math.floor(Date.now() / 1000)}`;
+      const p1 = createPayuniProvider({
+        merchantId: process.env.PAYUNI_MERCHANT_ID,
+        hashKey: process.env.PAYUNI_HASH_KEY,
+        hashIv: process.env.PAYUNI_HASH_IV,
+        sandbox: true,
+      });
+      const p2 = createPayuniProvider({
+        merchantId: process.env.PAYUNI_MERCHANT_ID,
+        hashKey: process.env.PAYUNI_HASH_KEY,
+        hashIv: process.env.PAYUNI_HASH_IV,
+        sandbox: true,
+      });
+      const [r1, r2] = await Promise.all([
+        p1.getPayment({ merTradeNo: id }).catch((e) => e),
+        p2.getPayment({ merTradeNo: id }).catch((e) => e),
+      ]);
+      for (const err of [r1, r2]) {
+        expect(isPaymentError(err)).toBe(true);
+        expect((err as PaymentError).code).toBe("NOT_FOUND");
+        expect((err as PaymentError).rawCode).toBe("QUERY03001");
+      }
+    },
+  );
 });
