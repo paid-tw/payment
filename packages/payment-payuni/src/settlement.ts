@@ -1,4 +1,4 @@
-import { PaymentError, type PaymentErrorCode } from "@paid-tw/payment";
+import { isPaymentError, PaymentError, type PaymentErrorCode } from "@paid-tw/payment";
 import { payuniDecrypt, payuniEnvelope, verifyPayuniHashInfo } from "./crypto.js";
 
 /**
@@ -95,6 +95,7 @@ export async function queryPayuniGrants(
   const parsed = await executeSettlementQuery(ctx, {
     path: PAYUNI_SETTLEMENT_PATHS.grantQuery,
     label: "grant_query",
+    isGrant: true,
     queryDate,
     page: input.page,
   });
@@ -103,17 +104,18 @@ export async function queryPayuniGrants(
     return { queryDate, items: [], raw: parsed };
   }
 
-  const rows = extractAllRows(parsed);
+  const rows = extractVerifiedRows(parsed, "grant_query");
   if (!matchesResultMerchant(parsed, rows, ctx.merchantId)) {
     throw new PaymentError("PROVIDER", "PAYUNi grant_query 回應商店代號不符，無法確認", "payuni", {
       raw: parsed,
     });
   }
+  const pageInfo = extractVerifiedPageInfo(parsed, input.page ?? 1);
 
   return {
     queryDate,
-    items: rows.map(normalizeGrantRow),
-    pageInfo: extractPageInfo(parsed),
+    items: rows.map((row) => normalizeGrantRow(row, parsed)),
+    pageInfo,
     raw: parsed,
   };
 }
@@ -127,6 +129,7 @@ export async function queryPayuniWithdrawals(
   const parsed = await executeSettlementQuery(ctx, {
     path: PAYUNI_SETTLEMENT_PATHS.withdrawQuery,
     label: "withdraw_query",
+    isGrant: false,
     queryDate,
   });
 
@@ -134,7 +137,7 @@ export async function queryPayuniWithdrawals(
     return { queryDate, items: [], raw: parsed };
   }
 
-  const rows = extractAllRows(parsed);
+  const rows = extractVerifiedRows(parsed, "withdraw_query");
   if (!matchesResultMerchant(parsed, rows, ctx.merchantId)) {
     throw new PaymentError(
       "PROVIDER",
@@ -146,31 +149,40 @@ export async function queryPayuniWithdrawals(
 
   return {
     queryDate,
-    items: rows.map(normalizeWithdrawRow),
+    items: rows.map((row) => normalizeWithdrawRow(row, parsed)),
     raw: parsed,
   };
 }
 
 async function executeSettlementQuery(
   ctx: PayuniSettlementContext,
-  req: { path: string; label: string; queryDate: string; page?: number },
+  req: { path: string; label: string; isGrant: boolean; queryDate: string; page?: number },
 ): Promise<Record<string, unknown>> {
   const { origin, merchantId, hashKey, hashIv } = ctx;
-  const timestamp = nextSettlementTimestamp(merchantId, req.path, req.queryDate, req.page);
-  const envelope = payuniEnvelope(
-    merchantId,
-    "1.0",
-    {
-      MerID: merchantId,
-      QueryDate: req.queryDate,
-      ...(req.page !== undefined ? { Page: req.page } : {}),
-      Timestamp: timestamp,
-    },
-    hashKey,
-    hashIv,
-  );
+  const timestamp = nextSettlementTimestamp(merchantId);
+
+  let envelope: { MerID: string; Version: string; EncryptInfo: string; HashInfo: string };
+  try {
+    envelope = payuniEnvelope(
+      merchantId,
+      "1.0",
+      {
+        MerID: merchantId,
+        QueryDate: req.queryDate,
+        ...(req.page !== undefined ? { Page: req.page } : {}),
+        Timestamp: timestamp,
+      },
+      hashKey,
+      hashIv,
+    );
+  } catch (err) {
+    throw new PaymentError("AUTH", "PAYUNi 簽章憑證格式無效（HashKey / HashIV）", "payuni", {
+      cause: err,
+    });
+  }
 
   let response: Response;
+  let text: string;
   try {
     response = await fetch(`${origin}${req.path}`, {
       method: "POST",
@@ -180,32 +192,34 @@ async function executeSettlementQuery(
       },
       body: new URLSearchParams(envelope),
     });
+    if (!response.ok) {
+      throw new PaymentError(
+        "PROVIDER",
+        `PAYUNi ${req.label} failed: ${response.status} ${response.statusText}`,
+        "payuni",
+        { rawCode: String(response.status) },
+      );
+    }
+    text = await response.text();
   } catch (err) {
-    throw new PaymentError("NETWORK", `PAYUNi ${req.label} 連線失敗`, "payuni", { cause: err });
+    if (isPaymentError(err)) throw err;
+    throw new PaymentError("NETWORK", `PAYUNi ${req.label} 連線或讀取回應失敗`, "payuni", {
+      cause: err,
+    });
   }
 
-  if (!response.ok) {
-    throw new PaymentError(
-      "PROVIDER",
-      `PAYUNi ${req.label} failed: ${response.status} ${response.statusText}`,
-      "payuni",
-      { rawCode: String(response.status) },
-    );
-  }
-
-  const text = await response.text();
   if (process.env.PAID_DEBUG === "1") {
     console.error(`[payuni] ${req.label} status:`, response.status);
     console.error(`[payuni] ${req.label} response:`, text);
   }
 
-  let result: { Status?: string; Message?: string; EncryptInfo?: string; HashInfo?: string };
+  let result: Record<string, unknown>;
   try {
     const body: unknown = JSON.parse(text);
     if (!body || typeof body !== "object" || Array.isArray(body)) {
       throw new Error("expected JSON object");
     }
-    result = body as { Status?: string; Message?: string; EncryptInfo?: string; HashInfo?: string };
+    result = body as Record<string, unknown>;
   } catch (err) {
     throw new PaymentError("PROVIDER", `PAYUNi ${req.label} 回應格式無效（非 JSON）`, "payuni", {
       raw: text,
@@ -213,30 +227,36 @@ async function executeSettlementQuery(
     });
   }
 
+  const outerStatus =
+    typeof result.Status === "string" && result.Status ? result.Status : undefined;
+  const outerMessage =
+    typeof result.Message === "string" && result.Message ? result.Message : undefined;
+
   if (typeof result.EncryptInfo !== "string" || !result.EncryptInfo) {
-    if (result.Status === "QUERY03002") {
+    if (outerStatus === "QUERY03002") {
       throw new PaymentError(
         "PROVIDER",
         `PAYUNi ${req.label} 回應查無資料（QUERY03002）但沒有可驗證的加密內容，無法確認`,
         "payuni",
         {
-          rawCode: result.Status,
-          rawMessage: result.Message || undefined,
+          rawCode: outerStatus,
+          rawMessage: outerMessage,
           raw: result,
         },
       );
     }
-    if (result.Status && result.Status !== "SUCCESS") {
-      throw settlementError(result.Status, result.Message, req.label, result);
+    if (outerStatus && outerStatus !== "SUCCESS") {
+      throw settlementError(outerStatus, outerMessage, req.label, result);
     }
     throw new PaymentError("PROVIDER", `PAYUNi ${req.label} 回應缺少可解析資料`, "payuni", {
       raw: result,
     });
   }
 
-  if (!verifyPayuniHashInfo(result.EncryptInfo, result.HashInfo, hashKey, hashIv)) {
+  const rawHashInfo = typeof result.HashInfo === "string" ? result.HashInfo : undefined;
+  if (!verifyPayuniHashInfo(result.EncryptInfo, rawHashInfo, hashKey, hashIv)) {
     throw new PaymentError("AUTH", `PAYUNi ${req.label} 回應 HashInfo 驗證失敗`, "payuni", {
-      rawCode: result.Status,
+      rawCode: outerStatus,
       raw: result,
     });
   }
@@ -262,13 +282,14 @@ async function executeSettlementQuery(
     });
   }
 
-  const status = str(parsed.Status) ?? (result.Status === "SUCCESS" ? "SUCCESS" : "");
+  // Require an authenticated Status inside EncryptInfo; never promote unsigned outer Status.
+  const status = str(parsed.Status);
   if (!status) {
     throw new PaymentError(
       "PROVIDER",
       `PAYUNi ${req.label} 回應的加密內容沒有 Status，無法確認查詢結果`,
       "payuni",
-      { rawCode: result.Status, raw: result },
+      { rawCode: outerStatus, raw: result },
     );
   }
 
@@ -288,11 +309,20 @@ async function executeSettlementQuery(
     throw settlementError(status, str(parsed.Message), req.label, result);
   }
 
+  if (!matchesSuccessIdentifiers(parsed, req.queryDate, timestamp, req.isGrant, req.page)) {
+    throw new PaymentError(
+      "PROVIDER",
+      `PAYUNi ${req.label} 回應的查詢識別資訊與請求不符，無法確認`,
+      "payuni",
+      { raw: parsed },
+    );
+  }
+
   return parsed;
 }
 
 function requireValidDate(queryDate: string | undefined): string {
-  if (!queryDate || !/^\d{4}-\d{2}-\d{2}$/.test(queryDate)) {
+  if (typeof queryDate !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(queryDate)) {
     throw new PaymentError(
       "VALIDATION",
       `PAYUNi 查詢日期格式需為 YYYY-MM-DD（收到 "${String(queryDate)}"）`,
@@ -312,18 +342,17 @@ function requireValidDate(queryDate: string | undefined): string {
 const MAX_TIMESTAMPS = 1024;
 const lastTimestamps = new Map<string, number>();
 
-function nextSettlementTimestamp(
-  merchantId: string,
-  path: string,
-  queryDate: string,
-  page?: number,
-): string {
+/**
+ * Guarantee strictly increasing per-merchant timestamps across all settlement
+ * queries so concurrent or back-to-back grant/withdraw/paged requests within the
+ * same second never share a timestamp.
+ */
+function nextSettlementTimestamp(merchantId: string): string {
   const nowSec = Math.floor(Date.now() / 1000);
-  const key = `${merchantId}\0${path}\0${queryDate}\0${page ?? ""}`;
-  const prev = lastTimestamps.get(key);
+  const prev = lastTimestamps.get(merchantId);
   const next = prev !== undefined && prev >= nowSec ? prev + 1 : nowSec;
-  lastTimestamps.delete(key);
-  lastTimestamps.set(key, next);
+  lastTimestamps.delete(merchantId);
+  lastTimestamps.set(merchantId, next);
   if (lastTimestamps.size > MAX_TIMESTAMPS) {
     const oldest = lastTimestamps.keys().next().value;
     if (oldest !== undefined) lastTimestamps.delete(oldest);
@@ -341,7 +370,29 @@ function matchesNoDataRequest(
   if (str(parsed.MerID) !== merchantId) return false;
   if (str(parsed.QueryDate) !== queryDate) return false;
   if (str(parsed.Timestamp) !== timestamp) return false;
-  if (page !== undefined && str(parsed.Page) !== String(page)) return false;
+  if (page !== undefined) {
+    return str(parsed.Page) === String(page);
+  }
+  return parsed.Page === undefined;
+}
+
+function matchesSuccessIdentifiers(
+  parsed: Record<string, unknown>,
+  queryDate: string,
+  timestamp: string,
+  isGrant: boolean,
+  page?: number,
+): boolean {
+  const respDate = str(parsed.QueryDate);
+  if (respDate !== undefined && respDate !== queryDate) return false;
+  const respTs = str(parsed.Timestamp);
+  if (respTs !== undefined && respTs !== timestamp) return false;
+  if (!isGrant) {
+    return parsed.Page === undefined && parsed.PageInfo === undefined;
+  }
+  const expectedPage = page ?? 1;
+  const respPage = str(parsed.Page);
+  if (respPage !== undefined && respPage !== String(expectedPage)) return false;
   return true;
 }
 
@@ -422,31 +473,102 @@ function extractFlatPageInfo(obj: Record<string, unknown>): Record<string, unkno
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
-function extractAllRows(parsed: Record<string, unknown>): Record<string, unknown>[] {
+function extractVerifiedRows(
+  parsed: Record<string, unknown>,
+  label: string,
+): Record<string, unknown>[] {
   const result = parsed.Result;
+  if (result === undefined) {
+    throw new PaymentError("PROVIDER", `PAYUNi ${label} 回應缺少 Result 資料`, "payuni", {
+      raw: parsed,
+    });
+  }
   if (Array.isArray(result)) {
-    return result.filter(
-      (item): item is Record<string, unknown> =>
-        Boolean(item) && typeof item === "object" && !Array.isArray(item),
-    );
+    if (result.length === 0) {
+      throw new PaymentError("PROVIDER", `PAYUNi ${label} 成功回應的 Result 不可為空`, "payuni", {
+        raw: parsed,
+      });
+    }
+    for (const item of result) {
+      if (
+        !item ||
+        typeof item !== "object" ||
+        Array.isArray(item) ||
+        Object.keys(item as Record<string, unknown>).length === 0
+      ) {
+        throw new PaymentError(
+          "PROVIDER",
+          `PAYUNi ${label} 回應包含無效的 Result 資料列`,
+          "payuni",
+          {
+            raw: parsed,
+          },
+        );
+      }
+    }
+    return result as Record<string, unknown>[];
   }
   if (result && typeof result === "object") {
-    return [result as Record<string, unknown>];
+    const rec = result as Record<string, unknown>;
+    if (Object.keys(rec).length === 0) {
+      throw new PaymentError("PROVIDER", `PAYUNi ${label} 成功回應的 Result 不可為空`, "payuni", {
+        raw: parsed,
+      });
+    }
+    return [rec];
   }
-  return extractIndexedFlatRows(parsed);
+  throw new PaymentError("PROVIDER", `PAYUNi ${label} 回應的 Result 格式無效`, "payuni", {
+    raw: parsed,
+  });
 }
 
-function extractPageInfo(parsed: Record<string, unknown>): PayuniPageInfo | undefined {
+function extractVerifiedPageInfo(
+  parsed: Record<string, unknown>,
+  expectedPage: number,
+): PayuniPageInfo | undefined {
+  if (parsed.PageInfo === undefined) return undefined;
   const raw = parsed.PageInfo;
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new PaymentError("PROVIDER", "PAYUNi grant_query 回應的 PageInfo 格式無效", "payuni", {
+      raw: parsed,
+    });
+  }
   const rec = raw as Record<string, unknown>;
-  const current = num(rec.Current);
-  const total = num(rec.Total);
-  if (current === undefined || total === undefined) return undefined;
+  const current = positiveInt(rec.Current);
+  const total = positiveInt(rec.Total);
+  if (current === undefined || total === undefined || current > total || current !== expectedPage) {
+    throw new PaymentError(
+      "PROVIDER",
+      "PAYUNi grant_query 回應的 PageInfo 頁碼無效或與查詢不符",
+      "payuni",
+      { raw: parsed },
+    );
+  }
   return { current, total };
 }
 
-function normalizeGrantRow(row: Record<string, unknown>): PayuniGrantRow {
+function positiveInt(input: unknown): number | undefined {
+  if (typeof input !== "string" && typeof input !== "number") return undefined;
+  if (input === "") return undefined;
+  const n = Number(input);
+  return Number.isInteger(n) && n >= 1 ? n : undefined;
+}
+
+function normalizeGrantRow(
+  row: Record<string, unknown>,
+  parsed: Record<string, unknown>,
+): PayuniGrantRow {
+  const hasGrantIdentity =
+    str(row.MerTradeNo) !== undefined ||
+    str(row.TradeNo) !== undefined ||
+    str(row.TradeDate) !== undefined ||
+    str(row.ExecuteAmt) !== undefined ||
+    str(row.FundsAmt) !== undefined;
+  if (!hasGrantIdentity) {
+    throw new PaymentError("PROVIDER", "PAYUNi grant_query 回應資料列缺少必要欄位", "payuni", {
+      raw: parsed,
+    });
+  }
   return {
     tradeDate: str(row.TradeDate),
     merTradeNo: str(row.MerTradeNo),
@@ -456,22 +578,51 @@ function normalizeGrantRow(row: Record<string, unknown>): PayuniGrantRow {
     bankChannel: str(row.BankChannel),
     paymentDate: str(row.PaymentDate),
     paymentInfo: str(row.PaymentInfo),
-    executeAmt: num(row.ExecuteAmt),
-    fee: num(row.Fee),
+    executeAmt: optionalFiniteNumber(row.ExecuteAmt, "ExecuteAmt", "grant_query", parsed),
+    fee: optionalFiniteNumber(row.Fee, "Fee", "grant_query", parsed),
     action: str(row.Action),
-    fundsAmt: num(row.FundsAmt),
+    fundsAmt: optionalFiniteNumber(row.FundsAmt, "FundsAmt", "grant_query", parsed),
     type: str(row.Type),
     raw: row,
   };
 }
 
-function normalizeWithdrawRow(row: Record<string, unknown>): PayuniWithdrawRow {
+function normalizeWithdrawRow(
+  row: Record<string, unknown>,
+  parsed: Record<string, unknown>,
+): PayuniWithdrawRow {
+  if (str(row.WithdrawDate) === undefined && str(row.WithdrawAmt) === undefined) {
+    throw new PaymentError("PROVIDER", "PAYUNi withdraw_query 回應資料列缺少必要欄位", "payuni", {
+      raw: parsed,
+    });
+  }
   return {
     withdrawDate: str(row.WithdrawDate),
-    withdrawAmt: num(row.WithdrawAmt),
+    withdrawAmt: optionalFiniteNumber(row.WithdrawAmt, "WithdrawAmt", "withdraw_query", parsed),
     withdrawStatus: str(row.WithdrawStatus),
     raw: row,
   };
+}
+
+function optionalFiniteNumber(
+  input: unknown,
+  field: string,
+  label: string,
+  parsed: Record<string, unknown>,
+): number | undefined {
+  if (input === null || input === undefined || input === "") return undefined;
+  if (typeof input !== "string" && typeof input !== "number") {
+    throw new PaymentError("PROVIDER", `PAYUNi ${label} 欄位 ${field} 格式無效`, "payuni", {
+      raw: parsed,
+    });
+  }
+  const value = Number(input);
+  if (!Number.isFinite(value)) {
+    throw new PaymentError("PROVIDER", `PAYUNi ${label} 欄位 ${field} 不是有效數字`, "payuni", {
+      raw: parsed,
+    });
+  }
+  return value;
 }
 
 function settlementError(status: string, message: string | undefined, label: string, raw: unknown) {
@@ -519,10 +670,4 @@ function str(input: unknown): string | undefined {
   if (typeof input === "string") return input;
   if (typeof input === "number" || typeof input === "boolean") return String(input);
   return JSON.stringify(input);
-}
-
-function num(input: unknown): number | undefined {
-  if (input === null || input === undefined || input === "") return undefined;
-  const value = Number(input);
-  return Number.isNaN(value) ? undefined : value;
 }

@@ -1,6 +1,8 @@
 import { http, HttpResponse } from "msw";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { isPaymentError, PaymentError } from "@paid-tw/payment";
+import { createPayuniProvider } from "../index.js";
+import { queryPayuniGrants, queryPayuniWithdrawals } from "../settlement.js";
 import {
   BASE,
   IV,
@@ -14,6 +16,7 @@ import {
   signedEnvelope,
   testProvider,
 } from "./server.js";
+import { grantNoDataPayload, withdrawNoDataPayload } from "./fixtures.js";
 
 const GRANT_URL = `${BASE}/api/trade/grant_query`;
 const WITHDRAW_URL = `${BASE}/api/trade/withdraw_query`;
@@ -93,7 +96,7 @@ describe("PAYUNi queryGrants — trade/grant_query", () => {
       fee: -25,
       fundsAmt: 975,
     });
-    expect(res.items[0]?.executeAmt! + res.items[0]?.fee!).toBe(res.items[0]?.fundsAmt);
+    expect((res.items[0]?.executeAmt ?? 0) + (res.items[0]?.fee ?? 0)).toBe(res.items[0]?.fundsAmt);
     expect(res.items[1]?.paymentType).toBe("信用卡|Apple Pay(非3D)");
   });
 
@@ -125,26 +128,33 @@ describe("PAYUNi queryGrants — trade/grant_query", () => {
     expect(res.pageInfo).toEqual({ current: 1, total: 2 });
   });
 
-  it("returns empty items on signed, correlated QUERY03002 (no data)", async () => {
+  it("returns empty items on signed, correlated sandbox-derived QUERY03002 (with and without Page)", async () => {
     server.use(
       http.post(GRANT_URL, async ({ request }) => {
         const { params } = parseRequest(await request.text());
-        const decrypted = new URLSearchParams({
-          Status: "QUERY03002",
-          Message: "查無符合撥款資料",
-          MerID: MERCHANT,
-          Timestamp: params.Timestamp ?? "",
-          QueryDate: params.QueryDate ?? "",
-          ...(params.Page ? { Page: params.Page } : {}),
-        }).toString();
-        return HttpResponse.json(signedEnvelope("QUERY03002", decrypted));
+        return HttpResponse.json(
+          signedEnvelope(
+            "QUERY03002",
+            grantNoDataPayload({
+              merId: MERCHANT,
+              queryDate: params.QueryDate ?? "",
+              timestamp: params.Timestamp ?? "",
+              page: params.Page,
+            }),
+          ),
+        );
       }),
     );
 
-    const res = await testProvider().queryGrants({ queryDate: "2026-12-17", page: 2 });
-    expect(res.queryDate).toBe("2026-12-17");
-    expect(res.items).toEqual([]);
-    expect(res.pageInfo).toBeUndefined();
+    const unpaged = await testProvider().queryGrants({ queryDate: "2026-12-17" });
+    expect(unpaged.queryDate).toBe("2026-12-17");
+    expect(unpaged.items).toEqual([]);
+    expect(unpaged.pageInfo).toBeUndefined();
+
+    const paged = await testProvider().queryGrants({ queryDate: "2026-12-17", page: 2 });
+    expect(paged.queryDate).toBe("2026-12-17");
+    expect(paged.items).toEqual([]);
+    expect(paged.pageInfo).toBeUndefined();
   });
 
   it("rejects unsigned or mismatched QUERY03002 with PROVIDER", async () => {
@@ -158,19 +168,272 @@ describe("PAYUNi queryGrants — trade/grant_query", () => {
     server.use(
       http.post(GRANT_URL, async ({ request }) => {
         const { params } = parseRequest(await request.text());
-        const stale = new URLSearchParams({
-          Status: "QUERY03002",
-          Message: "查無符合撥款資料",
-          MerID: MERCHANT,
-          Timestamp: "1",
-          QueryDate: params.QueryDate ?? "",
-        }).toString();
+        const stale = grantNoDataPayload({
+          merId: MERCHANT,
+          queryDate: params.QueryDate ?? "",
+          timestamp: "1",
+        });
         return HttpResponse.json(signedEnvelope("QUERY03002", stale));
       }),
     );
     expect((await fail(testProvider().queryGrants({ queryDate: "2026-12-17" }))).code).toBe(
       "PROVIDER",
     );
+  });
+
+  it("rejects reflected request envelopes that rely on unsigned outer Status: SUCCESS", async () => {
+    server.use(
+      http.post(GRANT_URL, async ({ request }) => {
+        const body = new URLSearchParams(await request.text());
+        return HttpResponse.json({
+          Status: "SUCCESS",
+          EncryptInfo: body.get("EncryptInfo"),
+          HashInfo: body.get("HashInfo"),
+        });
+      }),
+    );
+    expect((await fail(testProvider().queryGrants({ queryDate: "2026-12-17" }))).code).toBe(
+      "PROVIDER",
+    );
+
+    server.use(
+      http.post(WITHDRAW_URL, async ({ request }) => {
+        const body = new URLSearchParams(await request.text());
+        return HttpResponse.json({
+          Status: "SUCCESS",
+          EncryptInfo: body.get("EncryptInfo"),
+          HashInfo: body.get("HashInfo"),
+        });
+      }),
+    );
+    expect((await fail(testProvider().queryWithdrawals({ queryDate: "2026-12-17" }))).code).toBe(
+      "PROVIDER",
+    );
+  });
+
+  it("rejects signed SUCCESS responses with conflicting QueryDate, Timestamp, Page, or PageInfo", async () => {
+    for (const override of [
+      { QueryDate: "2026-12-16" },
+      { Timestamp: "1" },
+      { Page: "2" },
+      { PageInfo: { Current: "2", Total: "3" } },
+    ]) {
+      server.use(
+        http.post(GRANT_URL, async ({ request }) => {
+          const { params } = parseRequest(await request.text());
+          return HttpResponse.json(
+            signedEnvelope(
+              "SUCCESS",
+              JSON.stringify({
+                Status: "SUCCESS",
+                MerID: MERCHANT,
+                QueryDate: params.QueryDate,
+                Timestamp: params.Timestamp,
+                Result: [{ MerID: MERCHANT, MerTradeNo: "ORD-1", ExecuteAmt: "100" }],
+                ...override,
+              }),
+            ),
+          );
+        }),
+      );
+      expect((await fail(testProvider().queryGrants({ queryDate: "2026-12-17" }))).code).toBe(
+        "PROVIDER",
+      );
+    }
+
+    for (const withdrawOverride of [
+      { QueryDate: "2026-12-16" },
+      { Timestamp: "1" },
+      { Page: "1" },
+      { PageInfo: { Current: "1", Total: "1" } },
+    ]) {
+      server.use(
+        http.post(WITHDRAW_URL, async ({ request }) => {
+          const { params } = parseRequest(await request.text());
+          return HttpResponse.json(
+            signedEnvelope(
+              "SUCCESS",
+              JSON.stringify({
+                Status: "SUCCESS",
+                MerID: MERCHANT,
+                QueryDate: params.QueryDate,
+                Timestamp: params.Timestamp,
+                Result: [{ MerID: MERCHANT, WithdrawDate: "2026-12-17", WithdrawAmt: "100" }],
+                ...withdrawOverride,
+              }),
+            ),
+          );
+        }),
+      );
+      expect((await fail(testProvider().queryWithdrawals({ queryDate: "2026-12-17" }))).code).toBe(
+        "PROVIDER",
+      );
+    }
+  });
+
+  it("prevents same-second timestamp reuse across endpoints/pages and rejects swapped QUERY03002 replies", async () => {
+    const seenTimestamps: string[] = [];
+    server.use(
+      http.post(GRANT_URL, async ({ request }) => {
+        const { params } = parseRequest(await request.text());
+        seenTimestamps.push(params.Timestamp ?? "");
+        return HttpResponse.json(
+          signedEnvelope(
+            "QUERY03002",
+            grantNoDataPayload({
+              merId: MERCHANT,
+              queryDate: params.QueryDate ?? "",
+              timestamp: params.Timestamp ?? "",
+              page: params.Page,
+            }),
+          ),
+        );
+      }),
+      http.post(WITHDRAW_URL, async ({ request }) => {
+        const { params } = parseRequest(await request.text());
+        seenTimestamps.push(params.Timestamp ?? "");
+        return HttpResponse.json(
+          signedEnvelope(
+            "QUERY03002",
+            withdrawNoDataPayload({
+              merId: MERCHANT,
+              queryDate: params.QueryDate ?? "",
+              timestamp: params.Timestamp ?? "",
+            }),
+          ),
+        );
+      }),
+    );
+
+    await Promise.all([
+      testProvider().queryGrants({ queryDate: "2026-12-17" }),
+      testProvider().queryGrants({ queryDate: "2026-12-17", page: 2 }),
+      testProvider().queryWithdrawals({ queryDate: "2026-12-17" }),
+    ]);
+    expect(new Set(seenTimestamps).size).toBe(3);
+
+    // A signed Page=2 QUERY03002 swapped into an unpaged queryGrants() call must reject
+    server.use(
+      http.post(GRANT_URL, async ({ request }) => {
+        const { params } = parseRequest(await request.text());
+        return HttpResponse.json(
+          signedEnvelope(
+            "QUERY03002",
+            grantNoDataPayload({
+              merId: MERCHANT,
+              queryDate: params.QueryDate ?? "",
+              timestamp: params.Timestamp ?? "",
+              page: "2",
+            }),
+          ),
+        );
+      }),
+    );
+    expect((await fail(testProvider().queryGrants({ queryDate: "2026-12-17" }))).code).toBe(
+      "PROVIDER",
+    );
+
+    // A signed grant QUERY03002 with Page=1 swapped into queryWithdrawals() must reject
+    server.use(
+      http.post(WITHDRAW_URL, async ({ request }) => {
+        const { params } = parseRequest(await request.text());
+        return HttpResponse.json(
+          signedEnvelope(
+            "QUERY03002",
+            grantNoDataPayload({
+              merId: MERCHANT,
+              queryDate: params.QueryDate ?? "",
+              timestamp: params.Timestamp ?? "",
+              page: "1",
+            }),
+          ),
+        );
+      }),
+    );
+    expect((await fail(testProvider().queryWithdrawals({ queryDate: "2026-12-17" }))).code).toBe(
+      "PROVIDER",
+    );
+  });
+
+  it("rejects malformed Result or PageInfo payloads instead of returning empty/partial data", async () => {
+    for (const badBody of [
+      { Status: "SUCCESS", MerID: MERCHANT },
+      { Status: "SUCCESS", MerID: MERCHANT, Result: null },
+      { Status: "SUCCESS", MerID: MERCHANT, Result: "not-json" },
+      { Status: "SUCCESS", MerID: MERCHANT, Result: [] },
+      { Status: "SUCCESS", MerID: MERCHANT, Result: {} },
+      { Status: "SUCCESS", MerID: MERCHANT, Result: [null] },
+      { Status: "SUCCESS", MerID: MERCHANT, Result: ["bad"] },
+      {
+        Status: "SUCCESS",
+        MerID: MERCHANT,
+        Result: [{ MerID: MERCHANT, MerTradeNo: "ORD-1" }, "bad"],
+      },
+      { Status: "SUCCESS", MerID: MERCHANT, Result: [{}] },
+      { Status: "SUCCESS", MerID: MERCHANT, Result: [{ Foo: "bar" }] },
+      {
+        Status: "SUCCESS",
+        MerID: MERCHANT,
+        Result: [{ MerID: MERCHANT, MerTradeNo: "ORD-1", ExecuteAmt: "abc" }],
+      },
+      {
+        Status: "SUCCESS",
+        MerID: MERCHANT,
+        Result: [{ MerID: MERCHANT, MerTradeNo: "ORD-1", Fee: {} }],
+      },
+      {
+        Status: "SUCCESS",
+        MerID: MERCHANT,
+        PageInfo: { Current: "1" },
+        Result: [{ MerID: MERCHANT, MerTradeNo: "ORD-1" }],
+      },
+      {
+        Status: "SUCCESS",
+        MerID: MERCHANT,
+        PageInfo: { Current: "2", Total: "1" },
+        Result: [{ MerID: MERCHANT, MerTradeNo: "ORD-1" }],
+      },
+      {
+        Status: "SUCCESS",
+        MerID: MERCHANT,
+        PageInfo: { Current: "0", Total: "1" },
+        Result: [{ MerID: MERCHANT, MerTradeNo: "ORD-1" }],
+      },
+      {
+        Status: "SUCCESS",
+        MerID: MERCHANT,
+        PageInfo: "bad",
+        Result: [{ MerID: MERCHANT, MerTradeNo: "ORD-1" }],
+      },
+    ]) {
+      server.use(
+        http.post(GRANT_URL, () =>
+          HttpResponse.json(signedEnvelope("SUCCESS", JSON.stringify(badBody))),
+        ),
+      );
+      expect((await fail(testProvider().queryGrants({ queryDate: "2026-12-17" }))).code).toBe(
+        "PROVIDER",
+      );
+    }
+
+    for (const badWithdraw of [
+      { Status: "SUCCESS", MerID: MERCHANT, Result: [] },
+      { Status: "SUCCESS", MerID: MERCHANT, Result: [{ Foo: "bar" }] },
+      {
+        Status: "SUCCESS",
+        MerID: MERCHANT,
+        Result: [{ MerID: MERCHANT, WithdrawDate: "2026-12-17", WithdrawAmt: "abc" }],
+      },
+    ]) {
+      server.use(
+        http.post(WITHDRAW_URL, () =>
+          HttpResponse.json(signedEnvelope("SUCCESS", JSON.stringify(badWithdraw))),
+        ),
+      );
+      expect((await fail(testProvider().queryWithdrawals({ queryDate: "2026-12-17" }))).code).toBe(
+        "PROVIDER",
+      );
+    }
   });
 
   it("rejects cross-merchant SUCCESS results as PROVIDER", async () => {
@@ -211,13 +474,55 @@ describe("PAYUNi queryGrants — trade/grant_query", () => {
     expect(err.rawMessage).toBe("查詢日期須30天內，請重新確認");
   });
 
-  it("maps unsigned API00001 / HTTP error / bad HashInfo / decrypt error / network error", async () => {
-    server.use(
-      http.post(GRANT_URL, () => HttpResponse.json(payError("API00001", "Version error"))),
-    );
-    expect((await fail(testProvider().queryGrants({ queryDate: "2026-12-17" }))).code).toBe(
-      "PROVIDER",
-    );
+  it("normalizes credential, key-length, HTTP, body-read, non-string status, HashInfo, decrypt, and network failures", async () => {
+    // Missing/blank credentials reject asynchronously rather than throwing synchronously
+    const unconfigured = createPayuniProvider({ merchantId: "", hashKey: "", hashIv: "" });
+    const gCredErr = await unconfigured.queryGrants({ queryDate: "2026-12-17" }).catch((e) => e);
+    expect(isPaymentError(gCredErr)).toBe(true);
+    expect((gCredErr as PaymentError).code).toBe("AUTH");
+    const wCredErr = await unconfigured
+      .queryWithdrawals({ queryDate: "2026-12-17" })
+      .catch((e) => e);
+    expect(isPaymentError(wCredErr)).toBe(true);
+    expect((wCredErr as PaymentError).code).toBe("AUTH");
+
+    // Bad key byte length via provider and direct settlement helper -> AUTH PaymentError
+    expect(
+      (await fail(testProvider({ hashKey: "short" }).queryGrants({ queryDate: "2026-12-17" })))
+        .code,
+    ).toBe("AUTH");
+    expect(
+      (
+        await fail(
+          queryPayuniGrants(
+            { origin: BASE, merchantId: MERCHANT, hashKey: "short", hashIv: IV },
+            { queryDate: "2026-12-17" },
+          ),
+        )
+      ).code,
+    ).toBe("AUTH");
+    expect(
+      (
+        await fail(
+          queryPayuniWithdrawals(
+            { origin: BASE, merchantId: MERCHANT, hashKey: KEY, hashIv: "short" },
+            { queryDate: "2026-12-17" },
+          ),
+        )
+      ).code,
+    ).toBe("AUTH");
+
+    // Unsigned API00001 and non-string outer Status/Message -> PROVIDER without TypeError
+    for (const outer of [
+      payError("API00001", "Version error"),
+      { Status: 400 },
+      { Status: 400, Message: 123 },
+    ]) {
+      server.use(http.post(GRANT_URL, () => HttpResponse.json(outer)));
+      expect((await fail(testProvider().queryGrants({ queryDate: "2026-12-17" }))).code).toBe(
+        "PROVIDER",
+      );
+    }
 
     server.use(
       http.post(GRANT_URL, () =>
@@ -252,6 +557,17 @@ describe("PAYUNi queryGrants — trade/grant_query", () => {
     expect((await fail(testProvider().queryGrants({ queryDate: "2026-12-17" }))).code).toBe(
       "NETWORK",
     );
+
+    // Body-read stream failure normalizes to NETWORK
+    const brokenStream = new ReadableStream({
+      start(controller) {
+        controller.error(new Error("stream aborted mid-body"));
+      },
+    });
+    server.use(http.post(GRANT_URL, () => new HttpResponse(brokenStream, { status: 200 })));
+    expect((await fail(testProvider().queryGrants({ queryDate: "2026-12-17" }))).code).toBe(
+      "NETWORK",
+    );
   });
 
   it("rejects invalid queryDate or page before sending (VALIDATION)", async () => {
@@ -267,7 +583,7 @@ describe("PAYUNi queryGrants — trade/grant_query", () => {
 });
 
 describe("PAYUNi queryWithdrawals — trade/withdraw_query", () => {
-  it("parses withdrawal rows on SUCCESS and empty items on signed QUERY03002", async () => {
+  it("parses withdrawal rows on SUCCESS and empty items on sandbox-derived QUERY03002", async () => {
     server.use(
       http.post(WITHDRAW_URL, () =>
         HttpResponse.json(
@@ -300,14 +616,16 @@ describe("PAYUNi queryWithdrawals — trade/withdraw_query", () => {
     server.use(
       http.post(WITHDRAW_URL, async ({ request }) => {
         const { params } = parseRequest(await request.text());
-        const decrypted = new URLSearchParams({
-          Status: "QUERY03002",
-          Message: "查無符合提領資料",
-          MerID: MERCHANT,
-          Timestamp: params.Timestamp ?? "",
-          QueryDate: params.QueryDate ?? "",
-        }).toString();
-        return HttpResponse.json(signedEnvelope("QUERY03002", decrypted));
+        return HttpResponse.json(
+          signedEnvelope(
+            "QUERY03002",
+            withdrawNoDataPayload({
+              merId: MERCHANT,
+              queryDate: params.QueryDate ?? "",
+              timestamp: params.Timestamp ?? "",
+            }),
+          ),
+        );
       }),
     );
     const emptyRes = await testProvider().queryWithdrawals({ queryDate: "2026-12-17" });
@@ -332,14 +650,16 @@ describe("PAYUNi queryWithdrawals — trade/withdraw_query", () => {
     server.use(
       http.post(WITHDRAW_URL, async ({ request }) => {
         const { params } = parseRequest(await request.text());
-        const decrypted = new URLSearchParams({
-          Status: "QUERY03002",
-          Message: "查無符合提領資料",
-          MerID: MERCHANT,
-          Timestamp: params.Timestamp ?? "",
-          QueryDate: params.QueryDate ?? "",
-        }).toString();
-        return HttpResponse.json(signedEnvelope("QUERY03002", decrypted));
+        return HttpResponse.json(
+          signedEnvelope(
+            "QUERY03002",
+            withdrawNoDataPayload({
+              merId: MERCHANT,
+              queryDate: params.QueryDate ?? "",
+              timestamp: params.Timestamp ?? "",
+            }),
+          ),
+        );
       }),
     );
     vi.stubEnv("PAID_DEBUG", "1");
@@ -354,7 +674,7 @@ describe("PAYUNi queryWithdrawals — trade/withdraw_query", () => {
   });
 
   it("handles edge envelopes, querystring JSON Result/PageInfo, and all settlement error codes", async () => {
-    // Non-JSON / array / missing EncryptInfo under outer SUCCESS
+    // Non-JSON / array / missing EncryptInfo under outer SUCCESS or QUERY03002
     server.use(http.post(GRANT_URL, () => new HttpResponse("<html>", { status: 200 })));
     expect((await fail(testProvider().queryGrants({ queryDate: "2026-12-17" }))).code).toBe(
       "PROVIDER",
@@ -366,6 +686,13 @@ describe("PAYUNi queryWithdrawals — trade/withdraw_query", () => {
     );
 
     server.use(http.post(GRANT_URL, () => HttpResponse.json({ Status: "SUCCESS" })));
+    expect((await fail(testProvider().queryGrants({ queryDate: "2026-12-17" }))).code).toBe(
+      "PROVIDER",
+    );
+
+    server.use(
+      http.post(GRANT_URL, () => HttpResponse.json(payError("QUERY03002", "查無符合撥款資料"))),
+    );
     expect((await fail(testProvider().queryGrants({ queryDate: "2026-12-17" }))).code).toBe(
       "PROVIDER",
     );
@@ -421,23 +748,19 @@ describe("PAYUNi queryWithdrawals — trade/withdraw_query", () => {
       "PROVIDER",
     );
 
-    // Querystring with JSON Result + invalid PageInfo + back-to-back monotonic timestamps
+    // Querystring with JSON Result + valid PageInfo + single-object Result
     const qsJsonPayload = new URLSearchParams({
       Status: "SUCCESS",
       MerID: MERCHANT,
-      PageInfo: JSON.stringify({ Current: "1" }),
-      Result: JSON.stringify([{ MerTradeNo: "ORD-QS", ExecuteAmt: 100 }]),
+      PageInfo: JSON.stringify({ Current: "1", Total: "1" }),
+      Result: JSON.stringify({ MerTradeNo: "ORD-QS", ExecuteAmt: 100 }),
     }).toString();
     server.use(
       http.post(GRANT_URL, () => HttpResponse.json(signedEnvelope("SUCCESS", qsJsonPayload))),
     );
-    const [g1, g2] = await Promise.all([
-      testProvider().queryGrants({ queryDate: "2026-12-17" }),
-      testProvider().queryGrants({ queryDate: "2026-12-17" }),
-    ]);
+    const g1 = await testProvider().queryGrants({ queryDate: "2026-12-17" });
     expect(g1.items[0]?.merTradeNo).toBe("ORD-QS");
-    expect(g1.pageInfo).toBeUndefined();
-    expect(g2.items[0]?.merTradeNo).toBe("ORD-QS");
+    expect(g1.pageInfo).toEqual({ current: 1, total: 1 });
 
     // Cross-merchant withdraw_query row rejection
     server.use(

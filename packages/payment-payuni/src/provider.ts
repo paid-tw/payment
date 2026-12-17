@@ -509,12 +509,12 @@ export function createPayuniProvider(config: ProviderRuntimeConfig): PayuniProvi
       return verifyPayuniPaymentNotify(input, { merchantId, hashKey, hashIv });
     },
 
-    queryGrants(input: PayuniGrantQueryInput): Promise<PayuniGrantQueryResult> {
+    async queryGrants(input: PayuniGrantQueryInput): Promise<PayuniGrantQueryResult> {
       const { merchantId, hashKey, hashIv } = requireCredentials(config);
       return queryPayuniGrants({ origin, merchantId, hashKey, hashIv }, input);
     },
 
-    queryWithdrawals(input: PayuniWithdrawQueryInput): Promise<PayuniWithdrawQueryResult> {
+    async queryWithdrawals(input: PayuniWithdrawQueryInput): Promise<PayuniWithdrawQueryResult> {
       const { merchantId, hashKey, hashIv } = requireCredentials(config);
       return queryPayuniWithdrawals({ origin, merchantId, hashKey, hashIv }, input);
     },
