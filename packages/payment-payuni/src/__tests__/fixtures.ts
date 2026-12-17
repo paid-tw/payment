@@ -124,3 +124,54 @@ export function queryWalletPaid(authType: string | undefined): string {
     ],
   });
 }
+
+/**
+ * NotifyURL / ReturnURL payload (decrypted query string) for a paid UPP card
+ * payment. Field set mirrors sandbox card notifies reported in issue #15
+ * (`AuthDay`/`AuthTime`, `Card4No`, `CardBank`, `AuthType`, without `Card6No`
+ * or `PaymentDay`); values are placeholders.
+ */
+export const NOTIFY_CARD_PAID = [
+  "Status=SUCCESS",
+  `Message=${encodeURIComponent("授權成功")}`,
+  "MerID=TESTMER01",
+  "MerTradeNo=ORDER-123",
+  "TradeNo=UNI20260630000001",
+  "TradeAmt=100",
+  "TradeStatus=1",
+  "PaymentType=1",
+  "AuthType=1",
+  "AuthDay=20260630",
+  "AuthTime=120000",
+  "AuthCode=123456",
+  "AuthBank=807",
+  `AuthBankName=${encodeURIComponent("永豐銀行")}`,
+  "CardBank=807",
+  "Card4No=1234",
+  "CardInst=1",
+  "FirstAmt=100",
+  "EachAmt=0",
+  "Gateway=2",
+  "ResCode=00",
+  `ResCodeMsg=${encodeURIComponent("授權成功")}`,
+].join("&");
+
+/**
+ * Wallet UPP notify (Apple Pay = AuthType 4 with PaymentType 1).
+ */
+export const NOTIFY_WALLET_APPLEPAY_PAID = NOTIFY_CARD_PAID.replace("AuthType=1", "AuthType=4");
+
+/**
+ * A declined test card notify. Sandbox reports a `CREDIT*` error Status and
+ * `TradeStatus=2` (failed).
+ */
+export const NOTIFY_CARD_FAILED = [
+  "Status=CREDIT02001",
+  `Message=${encodeURIComponent("授權失敗")}`,
+  "MerID=TESTMER01",
+  "MerTradeNo=ORDER-124",
+  "TradeNo=UNI20260630000004",
+  "TradeAmt=120",
+  "TradeStatus=2",
+  "PaymentType=1",
+].join("&");

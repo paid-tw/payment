@@ -17,6 +17,13 @@ import {
   payuniHashInfo,
   verifyPayuniHashInfo,
 } from "./crypto.js";
+import {
+  mapPayuniPaymentType,
+  mapPayuniTradeStatus,
+  type PayuniNotifyInput,
+  type PayuniPaymentNotify,
+  verifyPayuniPaymentNotify,
+} from "./notify.js";
 
 export const PAYUNI_ORIGINS = {
   sandbox: "https://sandbox-api.payuni.com.tw",
@@ -84,13 +91,16 @@ export interface PayuniProvider extends PaymentProvider {
   /** Build the signed UPP form (`/api/upp`). Does not contact PAYUNi. */
   createPayment(input: PayuniCreatePaymentInput): Promise<PayuniCheckoutForm>;
   getPayment(input: GetPaymentRequest): Promise<NormalizedPaymentData>;
+  /** Verify a NotifyURL / ReturnURL payment-result POST (HashInfo + AES-GCM). */
+  verifyPaymentNotify(input: PayuniNotifyInput): PayuniPaymentNotify;
 }
 
 /**
  * PAYUNi (統一金流) adapter. Credentials + host live on the instance; `baseUrl`
  * (or the sandbox flag) selects the gateway origin so tests can point it at an
- * MSW mock. Implements the UPP checkout form and trade-query; refund is
- * declared unsupported and rejects with a normalized {@link PaymentError}.
+ * MSW mock. Implements the UPP checkout form, trade-query and notify
+ * verification; refund is declared unsupported and rejects with a normalized
+ * {@link PaymentError}.
  */
 export function createPayuniProvider(config: ProviderRuntimeConfig): PayuniProvider {
   const origin = (
@@ -340,6 +350,11 @@ export function createPayuniProvider(config: ProviderRuntimeConfig): PayuniProvi
       }
       return normalizeQueryResult(parsed);
     },
+
+    verifyPaymentNotify(input: PayuniNotifyInput): PayuniPaymentNotify {
+      const { merchantId, hashKey, hashIv } = requireCredentials(config);
+      return verifyPayuniPaymentNotify(input, { merchantId, hashKey, hashIv });
+    },
   };
 }
 
@@ -581,8 +596,8 @@ function tryParseJson(input: string): unknown {
 function normalizeQueryResult(parsed: Record<string, unknown>): NormalizedPaymentData {
   const result = extractFirstResult(parsed);
   return {
-    status: mapTradeStatus(asString(result?.TradeStatus)),
-    method: mapPaymentType(asString(result?.PaymentType), asString(result?.AuthType)),
+    status: mapPayuniTradeStatus(asString(result?.TradeStatus)),
+    method: mapPayuniPaymentType(asString(result?.PaymentType), asString(result?.AuthType)),
     amount: asNumber(result?.TradeAmt),
     paidAt: asString(result?.PaymentDay),
     tradeNo: asString(result?.TradeNo),
@@ -615,58 +630,6 @@ function extractFromFlatKeys(parsed: Record<string, unknown>) {
     out[field] = value;
   }
   return out;
-}
-
-function mapTradeStatus(value?: string) {
-  switch (value) {
-    case "1":
-      return "paid";
-    case "2":
-      return "failed";
-    case "3":
-      return "canceled";
-    case "4":
-      return "expired";
-    case "8":
-      return "pending";
-    case "9":
-      return "unpaid";
-    case "0":
-      return "initialized";
-    default:
-      return value ?? "unknown";
-  }
-}
-
-/**
- * PAYUNi reports wallets as card transactions: PaymentType=1 for all of them,
- * with the wallet in AuthType (1 一次付清, 2 分期, 3 紅利, 4 Apple Pay,
- * 5 Google Pay, 6 Samsung Pay, 7 銀聯, 8 Click to Pay). Wallets get their own
- * method so a query tells them apart from a plain card; the other AuthType
- * values stay "card", the same way ECPay's Credit_* family does.
- */
-const PAYUNI_WALLET_AUTH_TYPES: ReadonlyMap<string, string> = new Map([
-  ["4", "applepay"],
-  ["5", "googlepay"],
-  ["6", "samsungpay"],
-  ["8", "clicktopay"],
-]);
-
-function mapPaymentType(value?: string, authType?: string) {
-  switch (value) {
-    case "1":
-      return PAYUNI_WALLET_AUTH_TYPES.get(authType ?? "") ?? "card";
-    case "2":
-      return "atm";
-    case "3":
-      return "cvs";
-    case "9":
-      return "linepay";
-    case "11":
-      return "jkopay";
-    default:
-      return value ?? "unknown";
-  }
 }
 
 function asString(input: unknown): string | undefined {
