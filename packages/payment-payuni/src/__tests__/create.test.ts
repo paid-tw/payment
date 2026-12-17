@@ -94,13 +94,15 @@ describe("PAYUNi createPayment — UPP form", () => {
     expect(fields.Omitted).toBeUndefined();
   });
 
-  it("cannot produce a form accepted as paid by verifyPaymentNotify", async () => {
+  it("cannot produce a form accepted by verifyPaymentNotify", async () => {
     const provider = testProvider();
     const form = await provider.createPayment(base);
-    const notify = provider.verifyPaymentNotify(form.params);
-    expect(notify.success).toBe(false);
-    expect(notify.status).toBe("");
-    expect(notify.tradeStatus).toBe("unknown");
+    expect(() => provider.verifyPaymentNotify(form.params)).toThrow(PaymentError);
+    try {
+      provider.verifyPaymentNotify(form.params);
+    } catch (err) {
+      expect((err as PaymentError).code).toBe("VALIDATION");
+    }
   });
 });
 
@@ -145,6 +147,9 @@ describe("PAYUNi createPayment — validation (no network)", () => {
     "CloseStatus",
     "RefundStatus",
     "RemainAmt",
+    "Result",
+    "result",
+    "PageInfo",
     "_x",
     "a-b",
     "constructor",

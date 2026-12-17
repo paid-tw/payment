@@ -133,8 +133,14 @@ export function verifyPayuniPaymentNotify(
     );
   }
 
-  const status = str(decrypted.Status) ?? "";
-  const tradeStatus = mapPayuniTradeStatus(str(decrypted.TradeStatus));
+  const status = str(decrypted.Status);
+  const rawTradeStatus = str(decrypted.TradeStatus);
+  if (!status || !rawTradeStatus) {
+    throw new PaymentError("VALIDATION", "PAYUNi 通知缺少加密 Status 或 TradeStatus", "payuni", {
+      raw: { envelope, decrypted },
+    });
+  }
+  const tradeStatus = mapPayuniTradeStatus(rawTradeStatus);
   const paymentType = str(decrypted.PaymentType);
   const authType = str(decrypted.AuthType);
   const method = mapPayuniPaymentType(paymentType, authType);

@@ -1029,12 +1029,46 @@ describe("PAYUNi getPayment — error mapping", () => {
     expect((err as PaymentError).rawCode).toBe("500");
   });
 
-  it("wraps a transport failure as a NETWORK error", async () => {
+  it("wraps a transport failure or response body stream failure as a NETWORK error", async () => {
     server.use(http.post(QUERY_URL, () => HttpResponse.error()));
     const err = await testProvider()
       .getPayment({ merTradeNo: "x" })
       .catch((e) => e);
     expect((err as PaymentError).code).toBe("NETWORK");
+
+    const brokenStream = new ReadableStream({
+      start(controller) {
+        controller.error(new Error("stream reset"));
+      },
+    });
+    server.use(http.post(QUERY_URL, () => new HttpResponse(brokenStream, { status: 200 })));
+    const streamErr = await testProvider()
+      .getPayment({ merTradeNo: "x" })
+      .catch((e) => e);
+    expect((streamErr as PaymentError).code).toBe("NETWORK");
+  });
+
+  it("rejects a SUCCESS payload carrying a conflicting Timestamp (PROVIDER)", async () => {
+    server.use(
+      http.post(QUERY_URL, () =>
+        HttpResponse.json(
+          paySuccess(
+            JSON.stringify({
+              Status: "SUCCESS",
+              MerID: MERCHANT,
+              Timestamp: "1",
+              Result: [
+                { MerID: MERCHANT, MerTradeNo: "ORDER-123", TradeNo: "UNI1", TradeStatus: "1" },
+              ],
+            }),
+          ),
+        ),
+      ),
+    );
+    const err = await testProvider()
+      .getPayment({ merTradeNo: "ORDER-123" })
+      .catch((e) => e);
+    expect((err as PaymentError).code).toBe("PROVIDER");
   });
 });
 
@@ -1063,6 +1097,11 @@ describe("PAYUNi getPayment — validation (no network)", () => {
       .getPayment({ merTradeNo: "x" })
       .catch((e) => e);
     expect((errBlank as PaymentError).code).toBe("AUTH");
+
+    const errBadLen = await testProvider({ merchantId: MERCHANT, hashKey: "short", hashIv: IV })
+      .getPayment({ merTradeNo: "x" })
+      .catch((e) => e);
+    expect((errBadLen as PaymentError).code).toBe("AUTH");
   });
 });
 

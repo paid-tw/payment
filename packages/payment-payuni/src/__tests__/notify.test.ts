@@ -199,9 +199,19 @@ describe("PAYUNi notify — rejects what it cannot authenticate", () => {
     expect(err.code).toBe("VALIDATION");
   });
 
-  it("rejects a payload without MerTradeNo (VALIDATION)", () => {
+  it("rejects a payload without MerTradeNo, Status, or TradeStatus (VALIDATION)", () => {
     const payload = NOTIFY_CARD_PAID.replace("MerTradeNo=ORDER-123&", "");
     expect(fail(() => verifyPayuniPaymentNotify(notifyBody(payload), creds)).code).toBe(
+      "VALIDATION",
+    );
+
+    const noStatus = NOTIFY_CARD_PAID.replace("Status=SUCCESS&", "");
+    expect(fail(() => verifyPayuniPaymentNotify(notifyBody(noStatus), creds)).code).toBe(
+      "VALIDATION",
+    );
+
+    const noTradeStatus = NOTIFY_CARD_PAID.replace("TradeStatus=1&", "");
+    expect(fail(() => verifyPayuniPaymentNotify(notifyBody(noTradeStatus), creds)).code).toBe(
       "VALIDATION",
     );
   });

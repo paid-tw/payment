@@ -321,10 +321,19 @@ export function createPayuniProvider(config: ProviderRuntimeConfig): PayuniProvi
         TradeNo: sentTradeNo,
       });
 
-      const encryptInfo = payuniEncrypt(plain, hashKey, hashIv);
-      const hashInfo = payuniHashInfo(encryptInfo, hashKey, hashIv);
+      let encryptInfo: string;
+      let hashInfo: string;
+      try {
+        encryptInfo = payuniEncrypt(plain, hashKey, hashIv);
+        hashInfo = payuniHashInfo(encryptInfo, hashKey, hashIv);
+      } catch (err) {
+        throw new PaymentError("AUTH", "PAYUNi 簽章憑證格式無效（HashKey / HashIV）", "payuni", {
+          cause: err,
+        });
+      }
 
       let response: Response;
+      let text: string;
       try {
         response = await fetch(`${origin}${PAYUNI_PATHS.query}`, {
           method: "POST",
@@ -339,20 +348,21 @@ export function createPayuniProvider(config: ProviderRuntimeConfig): PayuniProvi
             HashInfo: hashInfo,
           }),
         });
+        if (!response.ok) {
+          throw new PaymentError(
+            "PROVIDER",
+            `PAYUNi query failed: ${response.status} ${response.statusText}`,
+            "payuni",
+            { rawCode: String(response.status) },
+          );
+        }
+        text = await response.text();
       } catch (err) {
-        throw new PaymentError("NETWORK", "PAYUNi query 連線失敗", "payuni", { cause: err });
+        if (isPaymentError(err)) throw err;
+        throw new PaymentError("NETWORK", "PAYUNi query 連線或讀取回應失敗", "payuni", {
+          cause: err,
+        });
       }
-
-      if (!response.ok) {
-        throw new PaymentError(
-          "PROVIDER",
-          `PAYUNi query failed: ${response.status} ${response.statusText}`,
-          "payuni",
-          { rawCode: String(response.status) },
-        );
-      }
-
-      const text = await response.text();
       if (process.env.PAID_DEBUG === "1") {
         console.error("[payuni] status:", response.status);
         console.error("[payuni] response:", text);
@@ -931,6 +941,8 @@ function matchesQueryResult(
 ): boolean {
   const parsedMerId = asString(parsed.MerID);
   if (parsedMerId !== undefined && parsedMerId !== queryContext.merchantId) return false;
+  const parsedTimestamp = asString(parsed.Timestamp);
+  if (parsedTimestamp !== undefined && parsedTimestamp !== queryContext.timestamp) return false;
   const first = extractFirstResult(parsed);
   const resultMerId = asString(first?.MerID);
   if (resultMerId !== undefined && resultMerId !== queryContext.merchantId) return false;
@@ -1065,6 +1077,8 @@ const RESPONSE_ONLY_UPP_PARAMS: ReadonlySet<string> = new Set([
   "refundamt",
   "remainamt",
   "tradefee",
+  "result",
+  "pageinfo",
 ]);
 
 const UPP_PARAM_NAME = /^[A-Za-z][A-Za-z0-9_]*$/;
