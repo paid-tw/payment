@@ -26,6 +26,15 @@ import {
   type PayuniPaymentNotify,
   verifyPayuniPaymentNotify,
 } from "./notify.js";
+import {
+  PAYUNI_SETTLEMENT_PATHS,
+  type PayuniGrantQueryInput,
+  type PayuniGrantQueryResult,
+  type PayuniWithdrawQueryInput,
+  type PayuniWithdrawQueryResult,
+  queryPayuniGrants,
+  queryPayuniWithdrawals,
+} from "./settlement.js";
 
 export const PAYUNI_ORIGINS = {
   sandbox: "https://sandbox-api.payuni.com.tw",
@@ -39,6 +48,7 @@ export const PAYUNI_PATHS = {
   close: "/api/trade/close",
   /** 交易取消授權 (Version 1.0): voids a trade that is not captured yet. */
   cancel: "/api/trade/cancel",
+  ...PAYUNI_SETTLEMENT_PATHS,
 } as const;
 
 /** 整合式支付頁 (UPP) Version. */
@@ -143,6 +153,10 @@ export interface PayuniProvider extends PaymentProvider {
   cancelRefund(input: PayuniCreditCloseInput): Promise<PayuniTradeActionResult>;
   /** `trade/cancel` (取消授權) on a card trade that is not captured yet. */
   cancelAuthorization(input: PayuniCancelAuthorizationInput): Promise<PayuniTradeActionResult>;
+  /** `trade/grant_query` (撥款查詢) for a single day (`YYYY-MM-DD`, within 30 days). */
+  queryGrants(input: PayuniGrantQueryInput): Promise<PayuniGrantQueryResult>;
+  /** `trade/withdraw_query` (提領查詢) for a single day (`YYYY-MM-DD`, within 30 days). */
+  queryWithdrawals(input: PayuniWithdrawQueryInput): Promise<PayuniWithdrawQueryResult>;
   /** Verify a NotifyURL / ReturnURL payment-result POST (HashInfo + AES-GCM). */
   verifyPaymentNotify(input: PayuniNotifyInput): PayuniPaymentNotify;
 }
@@ -493,6 +507,16 @@ export function createPayuniProvider(config: ProviderRuntimeConfig): PayuniProvi
     verifyPaymentNotify(input: PayuniNotifyInput): PayuniPaymentNotify {
       const { merchantId, hashKey, hashIv } = requireCredentials(config);
       return verifyPayuniPaymentNotify(input, { merchantId, hashKey, hashIv });
+    },
+
+    queryGrants(input: PayuniGrantQueryInput): Promise<PayuniGrantQueryResult> {
+      const { merchantId, hashKey, hashIv } = requireCredentials(config);
+      return queryPayuniGrants({ origin, merchantId, hashKey, hashIv }, input);
+    },
+
+    queryWithdrawals(input: PayuniWithdrawQueryInput): Promise<PayuniWithdrawQueryResult> {
+      const { merchantId, hashKey, hashIv } = requireCredentials(config);
+      return queryPayuniWithdrawals({ origin, merchantId, hashKey, hashIv }, input);
     },
   };
 

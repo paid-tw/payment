@@ -207,4 +207,31 @@ describe.skipIf(!live)("PAYUNi live trade-query (sandbox)", () => {
       expect((err as PaymentError).rawCode).toBe("QUERY03001");
     },
   );
+
+  it(
+    "trade/grant_query & trade/withdraw_query today -> empty or items; >30d -> QUERY02004 (VALIDATION)",
+    LIVE_OPTS,
+    async () => {
+      const now = Date.now();
+      const today = new Date(now).toISOString().slice(0, 10);
+      const old40 = new Date(now - 40 * 86400_000).toISOString().slice(0, 10);
+
+      const grants = await provider.queryGrants({ queryDate: today, page: 1 });
+      expect(grants.queryDate).toBe(today);
+      expect(Array.isArray(grants.items)).toBe(true);
+
+      const withdrawals = await provider.queryWithdrawals({ queryDate: today });
+      expect(withdrawals.queryDate).toBe(today);
+      expect(Array.isArray(withdrawals.items)).toBe(true);
+
+      for (const err of await Promise.all([
+        provider.queryGrants({ queryDate: old40 }).catch((e) => e),
+        provider.queryWithdrawals({ queryDate: old40 }).catch((e) => e),
+      ])) {
+        expect(isPaymentError(err)).toBe(true);
+        expect((err as PaymentError).code).toBe("VALIDATION");
+        expect((err as PaymentError).rawCode).toBe("QUERY02004");
+      }
+    },
+  );
 });
