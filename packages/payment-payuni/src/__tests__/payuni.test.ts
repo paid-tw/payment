@@ -23,6 +23,7 @@ import {
   QUERY_NOT_FOUND_TRADE_NO,
   QUERY_QS_JSON_RESULT,
   queryNotFoundPayload,
+  queryWalletPaid,
 } from "./fixtures.js";
 
 beforeAll(() => server.listen({ onUnhandledRequest: "error" }));
@@ -286,6 +287,129 @@ describe("PAYUNi getPayment — success shapes", () => {
       .getPayment(mutableNotFoundReq)
       .catch((e) => e);
     expect((err as PaymentError).code).toBe("NOT_FOUND");
+  });
+});
+
+describe("PAYUNi getPayment — wallets (PaymentType 1 + AuthType)", () => {
+  it.each([
+    ["4", "applepay"],
+    ["5", "googlepay"],
+    ["6", "samsungpay"],
+    ["8", "clicktopay"],
+  ])("AuthType %s is reported as %s, not card", async (authType, method) => {
+    server.use(
+      http.post(QUERY_URL, () => HttpResponse.json(paySuccess(queryWalletPaid(authType)))),
+    );
+    const data = await testProvider().getPayment({ merTradeNo: "ORDER-321" });
+    expect(data.status).toBe("paid");
+    expect(data.method).toBe(method);
+    expect((data.raw as Record<string, unknown>).AuthType).toBe(authType);
+  });
+
+  it.each([
+    ["0"],
+    [""],
+    ["1"],
+    ["2"],
+    ["3"],
+    ["7"],
+    ["99"],
+    ["constructor"],
+    ["__proto__"],
+    ["toString"],
+    [undefined],
+  ])("AuthType %s stays card", async (authType) => {
+    server.use(
+      http.post(QUERY_URL, () => HttpResponse.json(paySuccess(queryWalletPaid(authType)))),
+    );
+    const data = await testProvider().getPayment({ merTradeNo: "ORDER-321" });
+    expect(data.method).toBe("card");
+  });
+
+  it.each([
+    [4, "applepay"],
+    [5, "googlepay"],
+    [6, "samsungpay"],
+    [8, "clicktopay"],
+  ])("coerces numeric JSON PaymentType 1 + AuthType %s to %s", async (authType, method) => {
+    const payload = JSON.stringify({
+      Status: "SUCCESS",
+      MerID: MERCHANT,
+      Result: [
+        {
+          TradeNo: "UNI-NUM",
+          MerTradeNo: "ORDER-NUM",
+          TradeStatus: 1,
+          PaymentType: 1,
+          AuthType: authType,
+        },
+      ],
+    });
+    server.use(http.post(QUERY_URL, () => HttpResponse.json(paySuccess(payload))));
+    const data = await testProvider().getPayment({ merTradeNo: "ORDER-NUM" });
+    expect(data.method).toBe(method);
+  });
+
+  it("extracts wallet method from flattened Result[0][AuthType] querystring shape", async () => {
+    const payload = [
+      "Status=SUCCESS",
+      `MerID=${MERCHANT}`,
+      "Result[0][TradeNo]=UNI-FLAT",
+      "Result[0][MerTradeNo]=ORDER-FLAT",
+      "Result[0][TradeStatus]=1",
+      "Result[0][PaymentType]=1",
+      "Result[0][AuthType]=5",
+    ].join("&");
+    server.use(http.post(QUERY_URL, () => HttpResponse.json(paySuccess(payload))));
+    const data = await testProvider().getPayment({ merTradeNo: "ORDER-FLAT" });
+    expect(data.method).toBe("googlepay");
+  });
+
+  it("extracts wallet method from querystring JSON Result shape", async () => {
+    const payload = [
+      "Status=SUCCESS",
+      `MerID=${MERCHANT}`,
+      `Result=${encodeURIComponent(
+        JSON.stringify([
+          {
+            TradeNo: "UNI-QS",
+            MerTradeNo: "ORDER-QS",
+            TradeStatus: "1",
+            PaymentType: "1",
+            AuthType: "8",
+          },
+        ]),
+      )}`,
+    ].join("&");
+    server.use(http.post(QUERY_URL, () => HttpResponse.json(paySuccess(payload))));
+    const data = await testProvider().getPayment({ merTradeNo: "ORDER-QS" });
+    expect(data.method).toBe("clicktopay");
+  });
+
+  it.each([
+    ["2", "atm"],
+    ["3", "cvs"],
+    ["9", "linepay"],
+    ["11", "jkopay"],
+    ["99", "99"],
+    [undefined, "unknown"],
+  ])("ignores AuthType when PaymentType is %s", async (paymentType, expectedMethod) => {
+    const payload = JSON.stringify({
+      Status: "SUCCESS",
+      MerID: MERCHANT,
+      Result: [
+        {
+          TradeNo: "UNI8",
+          MerTradeNo: "ORDER-8",
+          TradeStatus: "1",
+          ...(paymentType === undefined ? {} : { PaymentType: paymentType }),
+          AuthType: "4",
+        },
+      ],
+    });
+    server.use(http.post(QUERY_URL, () => HttpResponse.json(paySuccess(payload))));
+    const data = await testProvider().getPayment({ merTradeNo: "ORDER-8" });
+    expect(data.method).toBe(expectedMethod);
   });
 });
 

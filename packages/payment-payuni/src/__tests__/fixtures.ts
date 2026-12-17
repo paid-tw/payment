@@ -89,3 +89,38 @@ export function queryNotFoundPayload(fields: {
   params.set("Timestamp", fields.timestamp);
   return params.toString();
 }
+
+/**
+ * A wallet payment as `trade/query` reports it: PaymentType stays "1" (card) and
+ * AuthType names the wallet ("4" = Apple Pay). Field names follow a sandbox
+ * Click to Pay / Apple Pay query; values are placeholders.
+ */
+export function queryWalletPaid(authType: string | undefined): string {
+  return JSON.stringify({
+    Status: "SUCCESS",
+    Message: "Success",
+    MerID: "TESTMER01",
+    Result: [
+      {
+        MerTradeNo: "ORDER-321",
+        TradeNo: "UNI20260630000004",
+        TradeAmt: "100",
+        TradeFee: "3",
+        TradeStatus: "1",
+        PaymentType: "1",
+        PaymentDay: "2026-06-30 14:00:00",
+        CreateDay: "2026-06-30 14:00:00",
+        Gateway: "2",
+        DataSource: "A",
+        Card4No: "0000",
+        CardInst: "1",
+        AuthCode: "000000",
+        ...(authType === undefined ? {} : { AuthType: authType }),
+        CardBank: "000",
+        CloseStatus: "2",
+        CloseAmt: "100",
+        RemainAmt: "100",
+      },
+    ],
+  });
+}
