@@ -208,11 +208,20 @@ export function createPayuniProvider(config: ProviderRuntimeConfig): PayuniProvi
       };
       Object.assign(fields, sanitizeExtraParams(input.params));
 
+      let params: PayuniCheckoutForm["params"];
+      try {
+        params = payuniEnvelope(merchantId, PAYUNI_UPP_VERSION, fields, hashKey, hashIv);
+      } catch (err) {
+        throw new PaymentError("AUTH", "PAYUNi 簽章憑證格式無效（HashKey / HashIV）", "payuni", {
+          cause: err,
+        });
+      }
+
       return {
         mode: "redirect",
         action: `${origin}${PAYUNI_PATHS.upp}`,
         method: "POST",
-        params: payuniEnvelope(merchantId, PAYUNI_UPP_VERSION, fields, hashKey, hashIv),
+        params,
       };
     },
 
@@ -737,26 +746,60 @@ function epochSeconds(): string {
   return String(Math.floor(Date.now() / 1000));
 }
 
-/** UPP fields this adapter derives or signs, mapped to how a caller sets them. */
+/** UPP fields this adapter derives or signs, mapped (lowercase) to how a caller sets them. */
 const RESERVED_UPP_PARAMS: ReadonlyMap<string, string | null> = new Map([
-  ["MerID", "provider config (merchantId)"],
-  ["Version", null],
-  ["Timestamp", null],
-  ["MerTradeNo", "orderId"],
-  ["TradeAmt", "amount"],
-  ["ProdDesc", "itemDesc"],
-  ["NotifyURL", "notifyUrl"],
-  ["ReturnURL", "returnUrl"],
-  ["Credit", 'method: "card"'],
-  ["UsrMail", "email"],
-  ["UsrMailFix", "emailLocked"],
-  ["TradeLExpireSec", "tradeLimit"],
-  ["Lang", "lang"],
+  ["merid", "provider config (merchantId)"],
+  ["version", null],
+  ["timestamp", null],
+  ["mertradeno", "orderId"],
+  ["tradeamt", "amount"],
+  ["proddesc", "itemDesc"],
+  ["notifyurl", "notifyUrl"],
+  ["returnurl", "returnUrl"],
+  ["credit", 'method: "card"'],
+  ["usrmail", "email"],
+  ["usrmailfix", "emailLocked"],
+  ["tradelexpiresec", "tradeLimit"],
+  ["lang", "lang"],
+]);
+
+/**
+ * Response-only notify/query fields that must never be signed into an outbound
+ * checkout form (otherwise a signed UPP form could be replayed to verifyPaymentNotify).
+ */
+const RESPONSE_ONLY_UPP_PARAMS: ReadonlySet<string> = new Set([
+  "status",
+  "message",
+  "tradestatus",
+  "tradeno",
+  "paymenttype",
+  "paymentday",
+  "authtype",
+  "authday",
+  "authtime",
+  "authcode",
+  "authbank",
+  "authbankname",
+  "card6no",
+  "card4no",
+  "cardbank",
+  "cardinst",
+  "firstamt",
+  "eachamt",
+  "gateway",
+  "rescode",
+  "rescodemsg",
+  "closestatus",
+  "closeamt",
+  "refundstatus",
+  "refundamt",
+  "remainamt",
+  "tradefee",
 ]);
 
 const UPP_PARAM_NAME = /^[A-Za-z][A-Za-z0-9_]*$/;
 
-/** Stringify passthrough values, drop `undefined`, refuse names we own. */
+/** Stringify passthrough values, drop `undefined`, refuse names we own or response-only fields. */
 function sanitizeExtraParams(
   extra: Record<string, string | number | undefined> | undefined,
 ): Record<string, string | number> {
@@ -767,19 +810,27 @@ function sanitizeExtraParams(
   if (!extra) return out;
   for (const [name, value] of Object.entries(extra)) {
     if (value === undefined) continue;
-    if (!UPP_PARAM_NAME.test(name) || name === "constructor" || name === "prototype") {
+    const lower = name.toLowerCase();
+    if (!UPP_PARAM_NAME.test(name) || lower === "constructor" || lower === "prototype") {
       throw new PaymentError(
         "VALIDATION",
         `PAYUNi params 的欄位名稱需為英數字與底線且以字母開頭（收到 "${name}"）`,
         "payuni",
       );
     }
-    if (RESERVED_UPP_PARAMS.has(name)) {
-      const alternative = RESERVED_UPP_PARAMS.get(name) ?? null;
+    if (RESERVED_UPP_PARAMS.has(lower)) {
+      const alternative = RESERVED_UPP_PARAMS.get(lower) ?? null;
       throw new PaymentError(
         "VALIDATION",
         `PAYUNi params.${name} 由 adapter 產生或已有具名參數，不可覆寫` +
           (alternative ? `（請改用 ${alternative}）` : ""),
+        "payuni",
+      );
+    }
+    if (RESPONSE_ONLY_UPP_PARAMS.has(lower)) {
+      throw new PaymentError(
+        "VALIDATION",
+        `PAYUNi params.${name} 為回應專用欄位，不可納入簽章結帳表單`,
         "payuni",
       );
     }

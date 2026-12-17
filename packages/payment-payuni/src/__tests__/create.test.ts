@@ -93,6 +93,15 @@ describe("PAYUNi createPayment — UPP form", () => {
     expect(fields.N).toBe("2");
     expect(fields.Omitted).toBeUndefined();
   });
+
+  it("cannot produce a form accepted as paid by verifyPaymentNotify", async () => {
+    const provider = testProvider();
+    const form = await provider.createPayment(base);
+    const notify = provider.verifyPaymentNotify(form.params);
+    expect(notify.success).toBe(false);
+    expect(notify.status).toBe("");
+    expect(notify.tradeStatus).toBe("unknown");
+  });
 });
 
 describe("PAYUNi createPayment — validation (no network)", () => {
@@ -120,11 +129,22 @@ describe("PAYUNi createPayment — validation (no network)", () => {
 
   it.each([
     "MerTradeNo",
+    "mertradeno",
     "TradeAmt",
     "Credit",
     "UsrMail",
     "Version",
     "Timestamp",
+    "Status",
+    "status",
+    "TradeStatus",
+    "tradeStatus",
+    "TradeNo",
+    "PaymentType",
+    "AuthCode",
+    "CloseStatus",
+    "RefundStatus",
+    "RemainAmt",
     "_x",
     "a-b",
     "constructor",
@@ -137,7 +157,7 @@ describe("PAYUNi createPayment — validation (no network)", () => {
     expect((await reject({ params: { Foo: Number.POSITIVE_INFINITY } }))?.code).toBe("VALIDATION");
   });
 
-  it("rejects with AUTH when credentials are missing", async () => {
+  it("rejects with AUTH when credentials are missing or invalid length", async () => {
     const err = await testProvider({ hashKey: undefined })
       .createPayment(base)
       .then(
@@ -145,5 +165,13 @@ describe("PAYUNi createPayment — validation (no network)", () => {
         (e: unknown) => e as PaymentError,
       );
     expect(err?.code).toBe("AUTH");
+
+    const badLenErr = await testProvider({ hashKey: "short-key" })
+      .createPayment(base)
+      .then(
+        () => undefined,
+        (e: unknown) => e as PaymentError,
+      );
+    expect(badLenErr?.code).toBe("AUTH");
   });
 });
