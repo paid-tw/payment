@@ -36,3 +36,12 @@ export type {
   PayuniNotifyInput,
   PayuniPaymentNotify,
 } from "./notify.js";
+export type {
+  PayuniGrantQueryInput,
+  PayuniGrantQueryResult,
+  PayuniGrantRow,
+  PayuniPageInfo,
+  PayuniWithdrawQueryInput,
+  PayuniWithdrawQueryResult,
+  PayuniWithdrawRow,
+} from "./settlement.js";

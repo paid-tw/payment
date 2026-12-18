@@ -175,3 +175,44 @@ export const NOTIFY_CARD_FAILED = [
   "TradeStatus=2",
   "PaymentType=1",
 ].join("&");
+
+/**
+ * Verbatim `QUERY03002` decrypted querystrings recorded from PAYUNi sandbox
+ * (`POST /api/trade/grant_query` and `POST /api/trade/withdraw_query`, 2026-12-17;
+ * `MerID` redacted to `TESTMER01`).
+ */
+export const GRANT_QUERY_NO_DATA =
+  "Status=QUERY03002&Message=%E6%9F%A5%E7%84%A1%E7%AC%A6%E5%90%88%E6%92%A5%E6%AC%BE%E8%B3%87%E6%96%99&MerID=TESTMER01&Timestamp=1797525883&QueryDate=2026-12-17";
+
+export const GRANT_QUERY_NO_DATA_PAGED =
+  "Status=QUERY03002&Message=%E6%9F%A5%E7%84%A1%E7%AC%A6%E5%90%88%E6%92%A5%E6%AC%BE%E8%B3%87%E6%96%99&MerID=TESTMER01&Timestamp=1797525891&QueryDate=2026-12-17&Page=1";
+
+export const WITHDRAW_QUERY_NO_DATA =
+  "Status=QUERY03002&Message=%E6%9F%A5%E7%84%A1%E7%AC%A6%E5%90%88%E6%8F%90%E9%A0%98%E8%B3%87%E6%96%99&MerID=TESTMER01&Timestamp=1797525895&QueryDate=2026-12-17";
+
+export function grantNoDataPayload(fields: {
+  merId: string;
+  queryDate: string;
+  timestamp: string;
+  page?: string;
+}): string {
+  const template = fields.page !== undefined ? GRANT_QUERY_NO_DATA_PAGED : GRANT_QUERY_NO_DATA;
+  const params = new URLSearchParams(template);
+  params.set("MerID", fields.merId);
+  params.set("QueryDate", fields.queryDate);
+  params.set("Timestamp", fields.timestamp);
+  if (fields.page !== undefined) params.set("Page", fields.page);
+  return params.toString();
+}
+
+export function withdrawNoDataPayload(fields: {
+  merId: string;
+  queryDate: string;
+  timestamp: string;
+}): string {
+  const params = new URLSearchParams(WITHDRAW_QUERY_NO_DATA);
+  params.set("MerID", fields.merId);
+  params.set("QueryDate", fields.queryDate);
+  params.set("Timestamp", fields.timestamp);
+  return params.toString();
+}

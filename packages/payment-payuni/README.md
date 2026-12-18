@@ -82,3 +82,14 @@ await payuni.cancelAuthorization({ tradeNo }); // trade/cancel
 ```
 
 `UNKNOWN` means the request may have reached PAYUNi but the outcome could not be verified (transport/stream error, non-2xx HTTP, unsigned envelope, bad `HashInfo`, not decryptable, missing/conflicting signed identifiers, missing/unmatched `RemainAmt`/`CloseAmt` delta, unbound post-mutation error, non-JSON) — query the trade before retrying. Nonexistent orders are stopped with `NOT_FOUND` (`QUERY03001`) during the pre-action query inside a per-trade lock before any mutating POST is sent; concurrent close/cancel calls for the same merchant/trade are serialized across provider instances. (Note: PAYUNi's v1.0/v2.0 responses omit request `Timestamp` on `trade/query` `SUCCESS` and `trade/close`/`trade/cancel`, so reconciliation verifies `RemainAmt`/`CloseAmt` deltas across locked pre/post queries.)
+
+## queryGrants / queryWithdrawals — settlement queries
+
+Adapter-specific reconciliation queries (Version `1.0`, single `YYYY-MM-DD` day within the past 30 days):
+
+```ts
+const grants = await payuni.queryGrants({ queryDate: "2026-12-17", page: 1 });
+const withdrawals = await payuni.queryWithdrawals({ queryDate: "2026-12-17" });
+```
+
+Signed "no data" responses (`QUERY03002`, verified against merchant, `QueryDate`, `Timestamp`, and `Page`) return `{ queryDate, items: [] }` cleanly. Beyond 30 days rejects with `VALIDATION` (`QUERY02004`).
