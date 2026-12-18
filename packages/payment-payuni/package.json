@@ -1,7 +1,7 @@
 {
   "name": "@paid-tw/payment-payuni",
-  "version": "0.1.2",
-  "description": "PAYUNi 統一金流 adapter for @paid-tw/payment — trade query (create/refund WIP).",
+  "version": "0.2.0",
+  "description": "PAYUNi 統一金流 adapter for @paid-tw/payment — UPP checkout, notify, query, refund/close/cancel, and settlement queries.",
   "keywords": [
     "payment",
     "payuni",
