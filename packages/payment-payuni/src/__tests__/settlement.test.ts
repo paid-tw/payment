@@ -646,7 +646,77 @@ describe("PAYUNi queryGrants — trade/grant_query", () => {
         Status: "SUCCESS",
         MerID: MERCHANT,
         PageInfo: { Current: "1", Total: "1" },
+        Result: [
+          { MerID: MERCHANT, MerTradeNo: "ORD-1", TradeDate: "2026-12-17", ExecuteAmt: "   " },
+        ],
+      },
+      {
+        Status: "SUCCESS",
+        MerID: MERCHANT,
+        PageInfo: { Current: "1", Total: "1" },
+        Result: [
+          { MerID: MERCHANT, MerTradeNo: "ORD-1", TradeDate: "2026-12-17", ExecuteAmt: "12.5" },
+        ],
+      },
+      {
+        Status: "SUCCESS",
+        MerID: MERCHANT,
+        PageInfo: { Current: "1", Total: "1" },
+        Result: [
+          { MerID: MERCHANT, MerTradeNo: "ORD-1", TradeDate: "2026-12-17", ExecuteAmt: 12.5 },
+        ],
+      },
+      {
+        Status: "SUCCESS",
+        MerID: MERCHANT,
+        PageInfo: { Current: "1", Total: "1" },
+        Result: [
+          { MerID: MERCHANT, MerTradeNo: "ORD-1", TradeDate: "2026-12-17", ExecuteAmt: "1e3" },
+        ],
+      },
+      {
+        Status: "SUCCESS",
+        MerID: MERCHANT,
+        PageInfo: { Current: "1", Total: "1" },
+        Result: [
+          {
+            MerID: MERCHANT,
+            MerTradeNo: "ORD-1",
+            TradeDate: "2026-12-17",
+            ExecuteAmt: "9007199254740993",
+          },
+        ],
+      },
+      {
+        Status: "SUCCESS",
+        MerID: MERCHANT,
+        PageInfo: { Current: "1", Total: "1" },
+        Result: [
+          {
+            MerID: MERCHANT,
+            MerTradeNo: "ORD-1",
+            TradeDate: "2026-12-17",
+            ExecuteAmt: 9007199254740992 * 2,
+          },
+        ],
+      },
+      {
+        Status: "SUCCESS",
+        MerID: MERCHANT,
+        PageInfo: { Current: "1", Total: "1" },
         Result: [{ MerID: MERCHANT, MerTradeNo: "ORD-1", TradeDate: "2026-12-17", Fee: {} }],
+      },
+      {
+        Status: "SUCCESS",
+        MerID: MERCHANT,
+        PageInfo: { Current: "9007199254740993", Total: "9007199254740993" },
+        Result: [{ MerID: MERCHANT, MerTradeNo: "ORD-1", TradeDate: "2026-12-17" }],
+      },
+      {
+        Status: "SUCCESS",
+        MerID: MERCHANT,
+        PageInfo: { Current: 1.5, Total: 2 },
+        Result: [{ MerID: MERCHANT, MerTradeNo: "ORD-1", TradeDate: "2026-12-17" }],
       },
       {
         Status: "SUCCESS",
@@ -690,6 +760,21 @@ describe("PAYUNi queryGrants — trade/grant_query", () => {
         Status: "SUCCESS",
         MerID: MERCHANT,
         Result: [{ MerID: MERCHANT, WithdrawDate: "2026-12-17", Amt: "abc" }],
+      },
+      {
+        Status: "SUCCESS",
+        MerID: MERCHANT,
+        Result: [{ MerID: MERCHANT, WithdrawDate: "2026-12-17", Amt: "   " }],
+      },
+      {
+        Status: "SUCCESS",
+        MerID: MERCHANT,
+        Result: [{ MerID: MERCHANT, WithdrawDate: "2026-12-17", Amt: "12.5" }],
+      },
+      {
+        Status: "SUCCESS",
+        MerID: MERCHANT,
+        Result: [{ MerID: MERCHANT, WithdrawDate: "2026-12-17", Amt: "9007199254740993" }],
       },
     ]) {
       server.use(

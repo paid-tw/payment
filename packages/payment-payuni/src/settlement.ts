@@ -369,16 +369,19 @@ function requireValidDate(queryDate: string | undefined): string {
 
 const TIMESTAMP_PRUNE_THRESHOLD = 1024;
 const lastTimestamps = new Map<string, number>();
+let lastPruneSec = -1;
 
 /**
  * Guarantee strictly increasing per-merchant timestamps across all settlement
  * queries so concurrent or back-to-back grant/withdraw/paged requests within the
  * same second never share a timestamp. Only expired entries (`ts < nowSec`) are
- * pruned so unexpired merchant records cannot be evicted before clock advances.
+ * pruned at most once per clock second so unexpired records cannot be evicted
+ * and bursts never cause quadratic scans.
  */
 function nextSettlementTimestamp(merchantId: string): string {
   const nowSec = Math.floor(Date.now() / 1000);
-  if (lastTimestamps.size >= TIMESTAMP_PRUNE_THRESHOLD) {
+  if (lastTimestamps.size >= TIMESTAMP_PRUNE_THRESHOLD && nowSec !== lastPruneSec) {
+    lastPruneSec = nowSec;
     for (const [key, ts] of lastTimestamps) {
       if (ts < nowSec) lastTimestamps.delete(key);
     }
@@ -595,11 +598,16 @@ function extractVerifiedPageInfo(
   return { current, total };
 }
 
+const UINT_STRING = /^\d+$/;
+const INT_STRING = /^-?\d+$/;
+
 function positiveInt(input: unknown): number | undefined {
-  if (typeof input !== "string" && typeof input !== "number") return undefined;
-  if (input === "") return undefined;
+  if (typeof input === "number") {
+    return Number.isSafeInteger(input) && input >= 1 ? input : undefined;
+  }
+  if (typeof input !== "string" || !UINT_STRING.test(input)) return undefined;
   const n = Number(input);
-  return Number.isInteger(n) && n >= 1 ? n : undefined;
+  return Number.isSafeInteger(n) && n >= 1 && BigInt(n) === BigInt(input) ? n : undefined;
 }
 
 function normalizeGrantRow(
@@ -626,10 +634,10 @@ function normalizeGrantRow(
     bankChannel: str(row.BankChannel),
     paymentDate: str(row.PaymentDate),
     paymentInfo: str(row.PaymentInfo),
-    executeAmt: optionalFiniteNumber(row.ExecuteAmt, "ExecuteAmt", "grant_query", parsed),
-    fee: optionalFiniteNumber(row.Fee, "Fee", "grant_query", parsed),
+    executeAmt: optionalSafeInt(row.ExecuteAmt, "ExecuteAmt", "grant_query", parsed),
+    fee: optionalSafeInt(row.Fee, "Fee", "grant_query", parsed),
     action: str(row.Action),
-    fundsAmt: optionalFiniteNumber(row.FundsAmt, "FundsAmt", "grant_query", parsed),
+    fundsAmt: optionalSafeInt(row.FundsAmt, "FundsAmt", "grant_query", parsed),
     type: str(row.Type),
     raw: row,
   };
@@ -651,8 +659,8 @@ function normalizeWithdrawRow(
     merName: str(row.MerName),
     withdrawType: str(row.WithdrawType),
     withdrawInfo: str(row.WithdrawInfo),
-    withdrawAmt: optionalFiniteNumber(row.Amt, "Amt", "withdraw_query", parsed),
-    fee: optionalFiniteNumber(row.Fee, "Fee", "withdraw_query", parsed),
+    withdrawAmt: optionalSafeInt(row.Amt, "Amt", "withdraw_query", parsed),
+    fee: optionalSafeInt(row.Fee, "Fee", "withdraw_query", parsed),
     withdrawStatus: str(row.WithdrawStatus),
     bankDate: str(row.BankDate),
     bankErrMsg: str(row.BankErrMsg),
@@ -660,21 +668,34 @@ function normalizeWithdrawRow(
   };
 }
 
-function optionalFiniteNumber(
+function optionalSafeInt(
   input: unknown,
   field: string,
   label: string,
   parsed: Record<string, unknown>,
 ): number | undefined {
   if (input === null || input === undefined || input === "") return undefined;
-  if (typeof input !== "string" && typeof input !== "number") {
+  if (typeof input === "number") {
+    if (!Number.isSafeInteger(input)) {
+      throw new PaymentError("PROVIDER", `PAYUNi ${label} 欄位 ${field} 不是安全整數`, "payuni", {
+        raw: parsed,
+      });
+    }
+    return input;
+  }
+  if (typeof input !== "string") {
     throw new PaymentError("PROVIDER", `PAYUNi ${label} 欄位 ${field} 格式無效`, "payuni", {
       raw: parsed,
     });
   }
+  if (!INT_STRING.test(input)) {
+    throw new PaymentError("PROVIDER", `PAYUNi ${label} 欄位 ${field} 不是有效整數字串`, "payuni", {
+      raw: parsed,
+    });
+  }
   const value = Number(input);
-  if (!Number.isFinite(value)) {
-    throw new PaymentError("PROVIDER", `PAYUNi ${label} 欄位 ${field} 不是有效數字`, "payuni", {
+  if (!Number.isSafeInteger(value) || BigInt(value) !== BigInt(input)) {
+    throw new PaymentError("PROVIDER", `PAYUNi ${label} 欄位 ${field} 超出安全整數範圍`, "payuni", {
       raw: parsed,
     });
   }
