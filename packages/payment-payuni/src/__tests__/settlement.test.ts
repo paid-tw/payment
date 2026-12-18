@@ -263,7 +263,7 @@ describe("PAYUNi queryGrants — trade/grant_query", () => {
                 MerID: MERCHANT,
                 QueryDate: params.QueryDate,
                 Timestamp: params.Timestamp,
-                Result: [{ MerID: MERCHANT, WithdrawDate: "2026-12-17", WithdrawAmt: "100" }],
+                Result: [{ MerID: MERCHANT, WithdrawDate: "2026-12-17", Amt: "100" }],
                 ...withdrawOverride,
               }),
             ),
@@ -434,7 +434,7 @@ describe("PAYUNi queryGrants — trade/grant_query", () => {
             JSON.stringify({
               Status: "SUCCESS",
               MerID: MERCHANT,
-              Result: [{ MerID: MERCHANT, WithdrawDate: "2026-12-17", WithdrawAmt: "500" }],
+              Result: [{ MerID: MERCHANT, WithdrawDate: "2026-12-17", Amt: "500" }],
             }),
           ),
         ),
@@ -497,18 +497,18 @@ describe("PAYUNi queryGrants — trade/grant_query", () => {
       {
         Status: "SUCCESS",
         MerID: MERCHANT,
-        Result: [{ MerID: MERCHANT, WithdrawAmt: "500" }],
+        Result: [{ MerID: MERCHANT, Amt: "500" }],
       },
       {
         Status: "SUCCESS",
         MerID: MERCHANT,
-        Result: [{ MerID: MERCHANT, WithdrawDate: "2026-12-16", WithdrawAmt: "500" }],
+        Result: [{ MerID: MERCHANT, WithdrawDate: "2026-12-16", Amt: "500" }],
       },
       {
         Status: "SUCCESS",
         MerID: MERCHANT,
         QueryDate: "2026-12-17",
-        Result: [{ MerID: MERCHANT, WithdrawDate: "2026-12-16", WithdrawAmt: "500" }],
+        Result: [{ MerID: MERCHANT, WithdrawDate: "2026-12-16", Amt: "500" }],
       },
     ]) {
       server.use(
@@ -689,7 +689,7 @@ describe("PAYUNi queryGrants — trade/grant_query", () => {
       {
         Status: "SUCCESS",
         MerID: MERCHANT,
-        Result: [{ MerID: MERCHANT, WithdrawDate: "2026-12-17", WithdrawAmt: "abc" }],
+        Result: [{ MerID: MERCHANT, WithdrawDate: "2026-12-17", Amt: "abc" }],
       },
     ]) {
       server.use(
@@ -876,8 +876,16 @@ describe("PAYUNi queryWithdrawals — trade/withdraw_query", () => {
               Result: [
                 {
                   WithdrawDate: "2026-12-17",
-                  WithdrawAmt: "975",
+                  ProcessNo: "W202612170001",
+                  MerID: MERCHANT,
+                  MerName: "Test Shop",
+                  WithdrawType: "1",
+                  WithdrawInfo: "807-1234",
+                  Amt: "975",
+                  Fee: "-15",
                   WithdrawStatus: "1",
+                  BankDate: "2026-12-18",
+                  BankErrMsg: "-",
                 },
               ],
             }),
@@ -889,8 +897,16 @@ describe("PAYUNi queryWithdrawals — trade/withdraw_query", () => {
     expect(res.items).toHaveLength(1);
     expect(res.items[0]).toMatchObject({
       withdrawDate: "2026-12-17",
+      processNo: "W202612170001",
+      merId: MERCHANT,
+      merName: "Test Shop",
+      withdrawType: "1",
+      withdrawInfo: "807-1234",
       withdrawAmt: 975,
+      fee: -15,
       withdrawStatus: "1",
+      bankDate: "2026-12-18",
+      bankErrMsg: "-",
     });
 
     server.use(
@@ -1064,7 +1080,7 @@ describe("PAYUNi queryWithdrawals — trade/withdraw_query", () => {
             JSON.stringify({
               Status: "SUCCESS",
               MerID: MERCHANT,
-              Result: { MerID: "OTHERMER", WithdrawAmt: "100" },
+              Result: { MerID: "OTHERMER", Amt: "100" },
             }),
           ),
         ),
@@ -1073,5 +1089,51 @@ describe("PAYUNi queryWithdrawals — trade/withdraw_query", () => {
     expect((await fail(testProvider().queryWithdrawals({ queryDate: "2026-12-17" }))).code).toBe(
       "PROVIDER",
     );
+  });
+
+  it("retains unexpired per-merchant timestamps across >1024 other merchants and prunes only expired entries", async () => {
+    const merchant = "EVICTMER01";
+    const baseMs = Date.now();
+    let currentMs = baseMs;
+    const issued: string[] = [];
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => currentMs);
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+      const rawBody = init?.body instanceof URLSearchParams ? init.body.toString() : "";
+      issued.push(parseRequest(rawBody).params.Timestamp ?? "");
+      return new Response("probe", { status: 502 });
+    });
+    try {
+      await queryPayuniWithdrawals(
+        { origin: BASE, merchantId: merchant, hashKey: KEY, hashIv: IV },
+        { queryDate: "2026-12-17" },
+      ).catch(() => {});
+      const ts1 = issued.at(-1) ?? "";
+
+      for (let i = 0; i < 1025; i++) {
+        await queryPayuniWithdrawals(
+          { origin: BASE, merchantId: `OTHER-${i}`, hashKey: KEY, hashIv: IV },
+          { queryDate: "2026-12-17" },
+        ).catch(() => {});
+      }
+
+      await queryPayuniWithdrawals(
+        { origin: BASE, merchantId: merchant, hashKey: KEY, hashIv: IV },
+        { queryDate: "2026-12-17" },
+      ).catch(() => {});
+      const ts2 = issued.at(-1) ?? "";
+      expect(Number(ts2)).toBeGreaterThan(Number(ts1));
+
+      // Advance clock past issued timestamps so expired entries are pruned cleanly on next call
+      currentMs = baseMs + 10_000;
+      await queryPayuniWithdrawals(
+        { origin: BASE, merchantId: merchant, hashKey: KEY, hashIv: IV },
+        { queryDate: "2026-12-17" },
+      ).catch(() => {});
+      const ts3 = issued.at(-1) ?? "";
+      expect(Number(ts3)).toBeGreaterThan(Number(ts2));
+    } finally {
+      nowSpy.mockRestore();
+      fetchSpy.mockRestore();
+    }
   });
 });

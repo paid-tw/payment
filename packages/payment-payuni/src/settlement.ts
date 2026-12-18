@@ -61,8 +61,16 @@ export interface PayuniGrantQueryResult {
 
 export interface PayuniWithdrawRow {
   withdrawDate?: string;
+  processNo?: string;
+  merId?: string;
+  merName?: string;
+  withdrawType?: string;
+  withdrawInfo?: string;
   withdrawAmt?: number;
+  fee?: number;
   withdrawStatus?: string;
+  bankDate?: string;
+  bankErrMsg?: string;
   raw: Record<string, unknown>;
 }
 
@@ -359,24 +367,25 @@ function requireValidDate(queryDate: string | undefined): string {
   return queryDate;
 }
 
-const MAX_TIMESTAMPS = 1024;
+const TIMESTAMP_PRUNE_THRESHOLD = 1024;
 const lastTimestamps = new Map<string, number>();
 
 /**
  * Guarantee strictly increasing per-merchant timestamps across all settlement
  * queries so concurrent or back-to-back grant/withdraw/paged requests within the
- * same second never share a timestamp.
+ * same second never share a timestamp. Only expired entries (`ts < nowSec`) are
+ * pruned so unexpired merchant records cannot be evicted before clock advances.
  */
 function nextSettlementTimestamp(merchantId: string): string {
   const nowSec = Math.floor(Date.now() / 1000);
+  if (lastTimestamps.size >= TIMESTAMP_PRUNE_THRESHOLD) {
+    for (const [key, ts] of lastTimestamps) {
+      if (ts < nowSec) lastTimestamps.delete(key);
+    }
+  }
   const prev = lastTimestamps.get(merchantId);
   const next = prev !== undefined && prev >= nowSec ? prev + 1 : nowSec;
-  lastTimestamps.delete(merchantId);
   lastTimestamps.set(merchantId, next);
-  if (lastTimestamps.size > MAX_TIMESTAMPS) {
-    const oldest = lastTimestamps.keys().next().value;
-    if (oldest !== undefined) lastTimestamps.delete(oldest);
-  }
   return String(next);
 }
 
@@ -630,15 +639,23 @@ function normalizeWithdrawRow(
   row: Record<string, unknown>,
   parsed: Record<string, unknown>,
 ): PayuniWithdrawRow {
-  if (str(row.WithdrawDate) === undefined && str(row.WithdrawAmt) === undefined) {
+  if (str(row.WithdrawDate) === undefined && str(row.Amt) === undefined) {
     throw new PaymentError("PROVIDER", "PAYUNi withdraw_query 回應資料列缺少必要欄位", "payuni", {
       raw: parsed,
     });
   }
   return {
     withdrawDate: str(row.WithdrawDate),
-    withdrawAmt: optionalFiniteNumber(row.WithdrawAmt, "WithdrawAmt", "withdraw_query", parsed),
+    processNo: str(row.ProcessNo),
+    merId: str(row.MerID),
+    merName: str(row.MerName),
+    withdrawType: str(row.WithdrawType),
+    withdrawInfo: str(row.WithdrawInfo),
+    withdrawAmt: optionalFiniteNumber(row.Amt, "Amt", "withdraw_query", parsed),
+    fee: optionalFiniteNumber(row.Fee, "Fee", "withdraw_query", parsed),
     withdrawStatus: str(row.WithdrawStatus),
+    bankDate: str(row.BankDate),
+    bankErrMsg: str(row.BankErrMsg),
     raw: row,
   };
 }
