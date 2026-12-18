@@ -171,27 +171,24 @@ export async function queryPayuniWithdrawals(
   };
 }
 
+type SettlementRequest =
+  | { path: string; label: string; isGrant: true; queryDate: string; page: number }
+  | { path: string; label: string; isGrant: false; queryDate: string };
+
 async function executeSettlementQuery(
   ctx: PayuniSettlementContext,
-  req: { path: string; label: string; isGrant: boolean; queryDate: string; page?: number },
+  req: SettlementRequest,
 ): Promise<Record<string, unknown>> {
   const { origin, merchantId, hashKey, hashIv } = ctx;
   const timestamp = nextSettlementTimestamp(merchantId);
 
+  const innerParams = req.isGrant
+    ? { MerID: merchantId, QueryDate: req.queryDate, Page: req.page, Timestamp: timestamp }
+    : { MerID: merchantId, QueryDate: req.queryDate, Timestamp: timestamp };
+
   let envelope: { MerID: string; Version: string; EncryptInfo: string; HashInfo: string };
   try {
-    envelope = payuniEnvelope(
-      merchantId,
-      "1.0",
-      {
-        MerID: merchantId,
-        QueryDate: req.queryDate,
-        ...(req.page !== undefined ? { Page: req.page } : {}),
-        Timestamp: timestamp,
-      },
-      hashKey,
-      hashIv,
-    );
+    envelope = payuniEnvelope(merchantId, "1.0", innerParams, hashKey, hashIv);
   } catch (err) {
     throw new PaymentError("AUTH", "PAYUNi 簽章憑證格式無效（HashKey / HashIV）", "payuni", {
       cause: err,
@@ -317,7 +314,7 @@ async function executeSettlementQuery(
   }
 
   if (status === "QUERY03002") {
-    if (!matchesNoDataRequest(parsed, merchantId, req.queryDate, timestamp, req.page)) {
+    if (!matchesNoDataRequest(parsed, merchantId, req, timestamp)) {
       throw new PaymentError(
         "PROVIDER",
         `PAYUNi ${req.label} 回應查無資料（QUERY03002）但無法核對請求識別資訊，無法確認`,
@@ -332,7 +329,7 @@ async function executeSettlementQuery(
     throw settlementError(status, str(parsed.Message), req.label, result);
   }
 
-  if (!matchesSuccessIdentifiers(parsed, req.queryDate, timestamp, req.isGrant, req.page)) {
+  if (!matchesSuccessIdentifiers(parsed, req, timestamp)) {
     throw new PaymentError(
       "PROVIDER",
       `PAYUNi ${req.label} 回應的查詢識別資訊與請求不符，無法確認`,
@@ -386,36 +383,31 @@ function nextSettlementTimestamp(merchantId: string): string {
 function matchesNoDataRequest(
   parsed: Record<string, unknown>,
   merchantId: string,
-  queryDate: string,
+  req: SettlementRequest,
   timestamp: string,
-  page?: number,
 ): boolean {
   if (str(parsed.MerID) !== merchantId) return false;
-  if (str(parsed.QueryDate) !== queryDate) return false;
+  if (str(parsed.QueryDate) !== req.queryDate) return false;
   if (str(parsed.Timestamp) !== timestamp) return false;
-  if (page !== undefined) {
-    return str(parsed.Page) === String(page);
-  }
-  return parsed.Page === undefined;
+  return req.isGrant ? str(parsed.Page) === String(req.page) : parsed.Page === undefined;
 }
 
 function matchesSuccessIdentifiers(
   parsed: Record<string, unknown>,
-  queryDate: string,
+  req: SettlementRequest,
   timestamp: string,
-  isGrant: boolean,
-  page?: number,
 ): boolean {
   const respDate = str(parsed.QueryDate);
-  if (respDate !== undefined && respDate !== queryDate) return false;
+  if (respDate !== undefined && respDate !== req.queryDate) return false;
   const respTs = str(parsed.Timestamp);
   if (respTs !== undefined && respTs !== timestamp) return false;
-  if (!isGrant) {
+  if (!req.isGrant) {
     return parsed.Page === undefined && parsed.PageInfo === undefined;
   }
   const respPage = str(parsed.Page);
-  if (respPage !== undefined && respPage !== String(page)) return false;
-  return true;
+  if (respPage !== undefined && respPage !== String(req.page)) return false;
+  // Require signed page metadata or exact request timestamp so page-1 rows cannot replay into page >= 2.
+  return respPage !== undefined || parsed.PageInfo !== undefined || respTs === timestamp;
 }
 
 function matchesResultMerchant(

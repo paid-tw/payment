@@ -409,7 +409,7 @@ describe("PAYUNi queryGrants — trade/grant_query", () => {
   });
 
   it("requires authenticated date correlation on SUCCESS (echoed QueryDate or matching row dates)", async () => {
-    // Omitting QueryDate & Timestamp succeeds when every row carries a matching date (including timestamps)
+    // Omitting QueryDate & Timestamp succeeds when PageInfo binds the page and every row carries a matching date (including timestamps)
     server.use(
       http.post(GRANT_URL, () =>
         HttpResponse.json(
@@ -418,6 +418,7 @@ describe("PAYUNi queryGrants — trade/grant_query", () => {
             JSON.stringify({
               Status: "SUCCESS",
               MerID: MERCHANT,
+              PageInfo: { Current: "1", Total: "1" },
               Result: [
                 { MerID: MERCHANT, MerTradeNo: "ORD-1", TradeDate: "2026-12-17" },
                 { MerID: MERCHANT, MerTradeNo: "ORD-2", TradeDate: "2026/12/17 12:00:00" },
@@ -449,11 +450,13 @@ describe("PAYUNi queryGrants — trade/grant_query", () => {
       {
         Status: "SUCCESS",
         MerID: MERCHANT,
+        PageInfo: { Current: "1", Total: "1" },
         Result: [{ MerID: MERCHANT, MerTradeNo: "ORD-1" }],
       },
       {
         Status: "SUCCESS",
         MerID: MERCHANT,
+        PageInfo: { Current: "1", Total: "1" },
         Result: [
           { MerID: MERCHANT, MerTradeNo: "ORD-1", TradeDate: "2026-12-17" },
           { MerID: MERCHANT, MerTradeNo: "ORD-2" },
@@ -462,17 +465,20 @@ describe("PAYUNi queryGrants — trade/grant_query", () => {
       {
         Status: "SUCCESS",
         MerID: MERCHANT,
+        PageInfo: { Current: "1", Total: "1" },
         Result: [{ MerID: MERCHANT, MerTradeNo: "ORD-1", TradeDate: "2026-12-16" }],
       },
       {
         Status: "SUCCESS",
         MerID: MERCHANT,
         QueryDate: "2026-12-17",
+        PageInfo: { Current: "1", Total: "1" },
         Result: [{ MerID: MERCHANT, MerTradeNo: "ORD-1", TradeDate: "2026-12-16" }],
       },
       {
         Status: "SUCCESS",
         MerID: MERCHANT,
+        PageInfo: { Current: "1", Total: "1" },
         Result: [{ MerID: MERCHANT, MerTradeNo: "ORD-1", TradeDate: "not-a-date" }],
       },
     ]) {
@@ -516,25 +522,122 @@ describe("PAYUNi queryGrants — trade/grant_query", () => {
     }
   });
 
+  it("requires signed Page, PageInfo, or exact request Timestamp on grant SUCCESS (prevents page-1 replay into page >= 2)", async () => {
+    const unboundGrantSuccess = JSON.stringify({
+      Status: "SUCCESS",
+      MerID: MERCHANT,
+      QueryDate: "2026-12-17",
+      Result: [
+        { MerID: MERCHANT, MerTradeNo: "ORD-P1", TradeDate: "2026-12-17", ExecuteAmt: "100" },
+      ],
+    });
+    server.use(
+      http.post(GRANT_URL, () => HttpResponse.json(signedEnvelope("SUCCESS", unboundGrantSuccess))),
+    );
+    expect(
+      (await fail(testProvider().queryGrants({ queryDate: "2026-12-17", page: 1 }))).code,
+    ).toBe("PROVIDER");
+    expect(
+      (await fail(testProvider().queryGrants({ queryDate: "2026-12-17", page: 2 }))).code,
+    ).toBe("PROVIDER");
+
+    // Signed page-1 reply carrying PageInfo.Current=1 cannot satisfy page=2
+    const page1Payload = JSON.stringify({
+      Status: "SUCCESS",
+      MerID: MERCHANT,
+      QueryDate: "2026-12-17",
+      PageInfo: { Current: "1", Total: "2" },
+      Result: [{ MerID: MERCHANT, MerTradeNo: "ORD-P1", TradeDate: "2026-12-17" }],
+    });
+    server.use(
+      http.post(GRANT_URL, () => HttpResponse.json(signedEnvelope("SUCCESS", page1Payload))),
+    );
+    expect(
+      (await fail(testProvider().queryGrants({ queryDate: "2026-12-17", page: 2 }))).code,
+    ).toBe("PROVIDER");
+
+    // Matching echoed Page="2" (without PageInfo or Timestamp) succeeds for page=2
+    server.use(
+      http.post(GRANT_URL, () =>
+        HttpResponse.json(
+          signedEnvelope(
+            "SUCCESS",
+            JSON.stringify({
+              Status: "SUCCESS",
+              MerID: MERCHANT,
+              Page: "2",
+              Result: [{ MerID: MERCHANT, MerTradeNo: "ORD-P2", TradeDate: "2026-12-17" }],
+            }),
+          ),
+        ),
+      ),
+    );
+    const byPage = await testProvider().queryGrants({ queryDate: "2026-12-17", page: 2 });
+    expect(byPage.items[0]?.merTradeNo).toBe("ORD-P2");
+
+    // Matching exact request Timestamp (without Page or PageInfo) succeeds for page=2
+    server.use(
+      http.post(GRANT_URL, async ({ request }) => {
+        const { params } = parseRequest(await request.text());
+        return HttpResponse.json(
+          signedEnvelope(
+            "SUCCESS",
+            JSON.stringify({
+              Status: "SUCCESS",
+              MerID: MERCHANT,
+              Timestamp: params.Timestamp,
+              Result: [{ MerID: MERCHANT, MerTradeNo: "ORD-P2-TS", TradeDate: "2026-12-17" }],
+            }),
+          ),
+        );
+      }),
+    );
+    const byTs = await testProvider().queryGrants({ queryDate: "2026-12-17", page: 2 });
+    expect(byTs.items[0]?.merTradeNo).toBe("ORD-P2-TS");
+  });
+
   it("rejects malformed Result or PageInfo payloads instead of returning empty/partial data", async () => {
     for (const badBody of [
-      { Status: "SUCCESS", MerID: MERCHANT },
-      { Status: "SUCCESS", MerID: MERCHANT, Result: null },
-      { Status: "SUCCESS", MerID: MERCHANT, Result: "not-json" },
-      { Status: "SUCCESS", MerID: MERCHANT, Result: [] },
-      { Status: "SUCCESS", MerID: MERCHANT, Result: {} },
-      { Status: "SUCCESS", MerID: MERCHANT, Result: [null] },
-      { Status: "SUCCESS", MerID: MERCHANT, Result: ["bad"] },
+      { Status: "SUCCESS", MerID: MERCHANT, PageInfo: { Current: "1", Total: "1" } },
+      { Status: "SUCCESS", MerID: MERCHANT, PageInfo: { Current: "1", Total: "1" }, Result: null },
       {
         Status: "SUCCESS",
         MerID: MERCHANT,
+        PageInfo: { Current: "1", Total: "1" },
+        Result: "not-json",
+      },
+      { Status: "SUCCESS", MerID: MERCHANT, PageInfo: { Current: "1", Total: "1" }, Result: [] },
+      { Status: "SUCCESS", MerID: MERCHANT, PageInfo: { Current: "1", Total: "1" }, Result: {} },
+      {
+        Status: "SUCCESS",
+        MerID: MERCHANT,
+        PageInfo: { Current: "1", Total: "1" },
+        Result: [null],
+      },
+      {
+        Status: "SUCCESS",
+        MerID: MERCHANT,
+        PageInfo: { Current: "1", Total: "1" },
+        Result: ["bad"],
+      },
+      {
+        Status: "SUCCESS",
+        MerID: MERCHANT,
+        PageInfo: { Current: "1", Total: "1" },
         Result: [{ MerID: MERCHANT, MerTradeNo: "ORD-1", TradeDate: "2026-12-17" }, "bad"],
       },
-      { Status: "SUCCESS", MerID: MERCHANT, Result: [{}] },
-      { Status: "SUCCESS", MerID: MERCHANT, QueryDate: "2026-12-17", Result: [{ Foo: "bar" }] },
+      { Status: "SUCCESS", MerID: MERCHANT, PageInfo: { Current: "1", Total: "1" }, Result: [{}] },
       {
         Status: "SUCCESS",
         MerID: MERCHANT,
+        QueryDate: "2026-12-17",
+        PageInfo: { Current: "1", Total: "1" },
+        Result: [{ Foo: "bar" }],
+      },
+      {
+        Status: "SUCCESS",
+        MerID: MERCHANT,
+        PageInfo: { Current: "1", Total: "1" },
         Result: [
           { MerID: MERCHANT, MerTradeNo: "ORD-1", TradeDate: "2026-12-17", ExecuteAmt: "abc" },
         ],
@@ -542,6 +645,7 @@ describe("PAYUNi queryGrants — trade/grant_query", () => {
       {
         Status: "SUCCESS",
         MerID: MERCHANT,
+        PageInfo: { Current: "1", Total: "1" },
         Result: [{ MerID: MERCHANT, MerTradeNo: "ORD-1", TradeDate: "2026-12-17", Fee: {} }],
       },
       {
@@ -608,7 +712,9 @@ describe("PAYUNi queryGrants — trade/grant_query", () => {
             JSON.stringify({
               Status: "SUCCESS",
               MerID: "OTHERMER",
-              Result: [{ MerID: "OTHERMER", MerTradeNo: "ORD-X" }],
+              QueryDate: "2026-12-17",
+              PageInfo: { Current: "1", Total: "1" },
+              Result: [{ MerID: "OTHERMER", MerTradeNo: "ORD-X", TradeDate: "2026-12-17" }],
             }),
           ),
         ),
